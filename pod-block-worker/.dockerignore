@@ -1,0 +1,15 @@
+node_modules
+npm-debug.log
+.git
+.gitignore
+.serverless
+.build
+.env
+.env.local
+dist
+coverage
+.DS_Store
+*.swp
+*.swo
+.vscode
+.idea

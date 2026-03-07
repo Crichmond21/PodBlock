@@ -1,0 +1,186 @@
+import { SQSRecord } from "aws-lambda"
+import { Episode } from "../types/episode"
+import { sqsHandler, transactionStatus } from "../utils/transactionHandler"
+import { DynamoDBHandler } from "../utils/dynamoDBHandler"
+import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3"
+import { SFNClient, StartExecutionCommand } from "@aws-sdk/client-sfn"
+import * as fs from "fs"
+import * as path from "path"
+import axios from "axios"
+import ffmpeg from "fluent-ffmpeg"
+import ffmpegStatic from "ffmpeg-static"
+import { chunkWavFile, extractWavChunk, AudioChunk } from "../utils/audioChunker"
+
+const s3Client = new S3Client({});
+const sfnClient = new SFNClient({});
+const episodeDb = new DynamoDBHandler(Episode, "PodBlock-Episode");
+
+// Set ffmpeg path from ffmpeg-static
+if (ffmpegStatic) {
+    ffmpeg.setFfmpegPath(ffmpegStatic);
+}
+
+interface PipelineResult {
+    episodeId: string;
+    podcastId: string;
+    s3KeyPrefix: string;
+    chunks: AudioChunk[];
+    totalChunks: number;
+}
+
+const PodcastPipelineHandlerDef: sqsHandler = {
+    eventType: "Podcast:Published",
+    eventSchema: Episode,
+    handle: async (record: SQSRecord) => {
+        const episodeData = JSON.parse(record.body);
+        const episodeId = episodeData.episode_guid;
+        const podcastId = episodeData.podcast_id;
+
+        let pipelineResult: PipelineResult | null = null;
+
+        try {
+            // Update status to processing
+            await episodeDb.write({
+                ...episodeData,
+                extraction_status: transactionStatus.Processing
+            });
+
+            const s3KeyPrefix = `${podcastId}/${episodeId}`;
+            const tempMp3Path = path.join("/tmp", `${episodeId}.mp3`);
+            const tempWavPath = path.join("/tmp", `${episodeId}.wav`);
+
+            console.log(`[${episodeId}] Starting pipeline: download → convert → chunk`);
+
+            // Step 1: Download MP3 from RSS link
+            console.log(`[${episodeId}] Downloading MP3 from ${episodeData.mp3_rss_link}`);
+            const response = await axios({
+                method: 'get',
+                url: episodeData.mp3_rss_link,
+                responseType: 'stream',
+                timeout: 300000 // 5 minutes
+            });
+
+            const writer = fs.createWriteStream(tempMp3Path);
+            response.data.pipe(writer);
+
+            await new Promise((resolve, reject) => {
+                writer.on('finish', resolve);
+                writer.on('error', reject);
+            });
+
+            const mp3Stats = fs.statSync(tempMp3Path);
+            console.log(`[${episodeId}] Downloaded MP3: ${(mp3Stats.size / 1024 / 1024).toFixed(2)}MB`);
+
+            // Step 2: Convert MP3 to WAV (16kHz, mono, pcm_s16le) for whisper
+            console.log(`[${episodeId}] Converting MP3 to WAV`);
+            await new Promise((resolve, reject) => {
+                ffmpeg(tempMp3Path)
+                    .toFormat('wav')
+                    .audioChannels(1)
+                    .audioFrequency(16000)
+                    .audioCodec('pcm_s16le')
+                    .on('error', reject)
+                    .on('end', resolve)
+                    .save(tempWavPath);
+            });
+
+            const wavStats = fs.statSync(tempWavPath);
+            console.log(`[${episodeId}] Converted to WAV: ${(wavStats.size / 1024 / 1024).toFixed(2)}MB`);
+
+            // Step 3: Upload original MP3 to S3
+            console.log(`[${episodeId}] Uploading MP3 to S3`);
+            await s3Client.send(new PutObjectCommand({
+                Bucket: "pod-block-transcription-assets",
+                Key: `${s3KeyPrefix}/audio.mp3`,
+                Body: fs.readFileSync(tempMp3Path)
+            }));
+
+            // Step 4: Chunk the WAV file
+            console.log(`[${episodeId}] Chunking WAV file`);
+            const chunkingResult = await chunkWavFile(tempWavPath, episodeId, podcastId, 10);
+            console.log(`[${episodeId}] Created ${chunkingResult.totalChunks} chunks`);
+
+            // Step 5: Extract and upload each chunk
+            console.log(`[${episodeId}] Uploading chunks to S3`);
+            for (const chunk of chunkingResult.chunks) {
+                const chunkPath = path.join("/tmp", `chunk_${chunk.chunkIndex}.wav`);
+                
+                await extractWavChunk(
+                    tempWavPath,
+                    chunkPath,
+                    chunk.startByte,
+                    chunk.endByte
+                );
+
+                const chunkData = fs.readFileSync(chunkPath);
+                await s3Client.send(new PutObjectCommand({
+                    Bucket: "pod-block-transcription-assets",
+                    Key: chunk.s3Key,
+                    Body: chunkData
+                }));
+
+                // Cleanup chunk file
+                if (fs.existsSync(chunkPath)) fs.unlinkSync(chunkPath);
+                
+                console.log(`[${episodeId}] Uploaded chunk ${chunk.chunkIndex + 1}/${chunkingResult.totalChunks}`);
+            }
+
+            pipelineResult = {
+                episodeId,
+                podcastId,
+                s3KeyPrefix,
+                chunks: chunkingResult.chunks,
+                totalChunks: chunkingResult.totalChunks
+            };
+
+            // Update status to awaiting transcription
+            await episodeDb.write({
+                ...episodeData,
+                extraction_status: transactionStatus.Transcribing,
+                path_to_s3: s3KeyPrefix,
+                chunk_count: chunkingResult.totalChunks,
+                chunks_metadata: chunkingResult.chunks
+            });
+
+            // Trigger Step Functions state machine to orchestrate chunk transcriptions
+            const stateMachineArn = process.env.TRANSCRIPTION_STATE_MACHINE_ARN;
+            if (!stateMachineArn) {
+                throw new Error("TRANSCRIPTION_STATE_MACHINE_ARN environment variable not set");
+            }
+
+            console.log(`[${episodeId}] Starting Step Functions execution`);
+            await sfnClient.send(new StartExecutionCommand({
+                stateMachineArn,
+                input: JSON.stringify(pipelineResult),
+                name: `transcribe-${episodeId}-${Date.now()}`
+            }));
+
+            console.log(`[${episodeId}] Pipeline completed successfully`);
+            return { id: episodeId, status: transactionStatus.Transcribing };
+
+        } catch (error) {
+            console.error(`[${episodeId}] Error in PodcastPipelineHandler:`, error);
+            
+            try {
+                await episodeDb.write({
+                    ...episodeData,
+                    extraction_status: transactionStatus.Error,
+                    error_message: error instanceof Error ? error.message : String(error)
+                });
+            } catch (dbError) {
+                console.error(`[${episodeId}] Failed to update error status in DynamoDB:`, dbError);
+            }
+
+            return { id: episodeId, status: transactionStatus.Error };
+        } finally {
+            // Cleanup /tmp
+            const tempMp3Path = path.join("/tmp", `${episodeId}.mp3`);
+            const tempWavPath = path.join("/tmp", `${episodeId}.wav`);
+            
+            if (fs.existsSync(tempMp3Path)) fs.unlinkSync(tempMp3Path);
+            if (fs.existsSync(tempWavPath)) fs.unlinkSync(tempWavPath);
+        }
+    }
+}
+
+export const PodcastPipelineHandler = PodcastPipelineHandlerDef;

@@ -1,0 +1,252 @@
+service: pod-block-worker
+frameworkVersion: '3'
+
+provider:
+  name: aws
+  region: us-east-1
+  httpApi:
+    cors: true
+  # environment:
+    # TRANSCRIPTION_STATE_MACHINE_ARN: !Ref TranscriptionStateMachine
+    # QUEUE_URL: !Ref PodcastQueue
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action: 
+            - dynamodb:GetItem
+            - dynamodb:PutItem
+            - dynamodb:BatchGetItem
+            - dynamodb:Scan
+          Resource: "*"
+        - Effect: Allow
+          Action:
+            - s3:GetObject
+            - s3:PutObject
+          Resource: "arn:aws:s3:::pod-block-transcription-assets/*"
+        # - Effect: Allow
+        #   Action:
+        #     - states:StartExecution
+          # Resource: !GetAtt TranscriptionStateMachine.Arn
+
+functions:
+  producer:
+    handler: "dist/index.producer"
+    events:
+      - httpApi:
+          method: post
+          path: /produce
+  
+  podcast_service:
+    handler: "dist/index.podcastService"
+    events:
+      - httpApi:
+          method: post
+          path: /podcast
+      - httpApi:
+          method: get
+          path: /podcast
+      - httpApi:
+          method: get
+          path: /podcastList
+      - httpApi:
+          method: get
+          path: /episode
+      - httpApi:
+          method: get
+          path: /episodeList
+  
+  podcastPipeline:
+    image: ${aws:accountId}.dkr.ecr.${aws:region}.amazonaws.com/pod-block-worker:latest
+    timeout: 600
+    memorySize: 1024
+    architecture: x86_64
+    events:
+      - sqs:
+          arn: "arn:aws:sqs:us-east-1:${aws:accountId}:pod-block-podcast-queue"
+          batchSize: 1
+    # environment:
+    #   TRANSCRIPTION_STATE_MACHINE_ARN: !Ref TranscriptionStateMachine
+  
+  podcastChunkTranscribe:
+    handler: "dist/transactionHandlers/podcastChunkTranscribe.handler"
+    timeout: 900
+    memorySize: 2048
+    environment:
+      NODE_OPTIONS: "--max-old-space-size=2048"
+  
+  podcastMergeTranscribe:
+    handler: "dist/transactionHandlers/podcastMergeTranscribe.handler"
+    timeout: 300
+    memorySize: 512
+
+resources:
+  Resources:
+    PodcastQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: pod-block-podcast-queue
+        VisibilityTimeout: 600
+        MessageRetentionPeriod: 86400
+
+    Episode:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: PodBlock-Episode
+        AttributeDefinitions:
+          - AttributeName: episode_guid
+            AttributeType: S
+        KeySchema:
+          - AttributeName: episode_guid
+            KeyType: HASH
+        ProvisionedThroughput:
+          ReadCapacityUnits: 1
+          WriteCapacityUnits: 1
+    Podcast:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: PodBlock-Podcast
+        AttributeDefinitions:
+          - AttributeName: id
+            AttributeType: S
+        KeySchema:
+          - AttributeName: id
+            KeyType: HASH
+        ProvisionedThroughput:
+          ReadCapacityUnits: 1
+          WriteCapacityUnits: 1
+    Transcriptions:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: pod-block-transcription-assets
+        VersioningConfiguration:
+          Status: Enabled
+    
+    # TranscriptionStateMachine:
+    #   Type: AWS::StepFunctions::StateMachine
+    #   Properties:
+    #     StateMachineType: STANDARD
+    #     RoleArn: !GetAtt StepFunctionsExecutionRole.Arn
+    #     DefinitionString: !Sub
+    #       - |
+    #         {
+    #           "Comment": "Orchestrates parallel transcription of audio chunks and merges results",
+    #           "StartAt": "TranscribeChunksInParallel",
+    #           "States": {
+    #             "TranscribeChunksInParallel": {
+    #               "Type": "Map",
+    #               "ItemsPath": "$.chunks",
+    #               "MaxConcurrency": 5,
+    #               "Iterator": {
+    #                 "StartAt": "TranscribeChunk",
+    #                 "States": {
+    #                   "TranscribeChunk": {
+    #                     "Type": "Task",
+    #                     "Resource": "${PodcastChunkTranscribeArn}",
+    #                     "Parameters": {
+    #                       "episodeId.$": "$.episodeId",
+    #                       "podcastId.$": "$.podcastId",
+    #                       "chunkIndex.$": "$.chunkIndex",
+    #                       "s3Key.$": "$.s3Key",
+    #                       "totalChunks.$": "$.totalChunks"
+    #                     },
+    #                     "TimeoutSeconds": 900,
+    #                     "Retry": [
+    #                       {
+    #                         "ErrorEquals": ["States.TaskFailed", "States.Timeout"],
+    #                         "IntervalSeconds": 2,
+    #                         "MaxAttempts": 2,
+    #                         "BackoffRate": 2.0
+    #                       }
+    #                     ],
+    #                     "Catch": [
+    #                       {
+    #                         "ErrorEquals": ["States.ALL"],
+    #                         "ResultPath": "$.error",
+    #                         "Next": "TranscriptionChunkFailed"
+    #                       }
+    #                     ],
+    #                     "End": true
+    #                   },
+    #                   "TranscriptionChunkFailed": {
+    #                     "Type": "Fail",
+    #                     "Error": "ChunkTranscriptionFailed",
+    #                     "Cause": "Failed to transcribe audio chunk"
+    #                   }
+    #                 }
+    #               },
+    #               "ResultPath": "$.transcriptionResults",
+    #               "Next": "MergeTranscriptions",
+    #               "Catch": [
+    #                 {
+    #                   "ErrorEquals": ["States.ALL"],
+    #                   "ResultPath": "$.error",
+    #                   "Next": "ParallelTranscriptionFailed"
+    #                 }
+    #               ]
+    #             },
+    #             "MergeTranscriptions": {
+    #               "Type": "Task",
+    #               "Resource": "${PodcastMergeTranscribeArn}",
+    #               "Parameters": {
+    #                 "episodeId.$": "$.episodeId",
+    #                 "podcastId.$": "$.podcastId",
+    #                 "s3KeyPrefix.$": "$.s3KeyPrefix",
+    #                 "chunks.$": "$.chunks",
+    #                 "totalChunks.$": "$.totalChunks"
+    #               },
+    #               "TimeoutSeconds": 300,
+    #               "Retry": [
+    #                 {
+    #                   "ErrorEquals": ["States.TaskFailed", "States.Timeout"],
+    #                   "IntervalSeconds": 2,
+    #                   "MaxAttempts": 2,
+    #                   "BackoffRate": 2.0
+    #                 }
+    #               ],
+    #               "Catch": [
+    #                 {
+    #                   "ErrorEquals": ["States.ALL"],
+    #                   "ResultPath": "$.error",
+    #                   "Next": "MergeTranscriptionFailed"
+    #                 }
+    #               ],
+    #               "End": true
+    #             },
+    #             "ParallelTranscriptionFailed": {
+    #               "Type": "Fail",
+    #               "Error": "ParallelTranscriptionFailed",
+    #               "Cause": "One or more chunk transcriptions failed"
+    #             },
+    #             "MergeTranscriptionFailed": {
+    #               "Type": "Fail",
+    #               "Error": "MergeTranscriptionFailed",
+    #               "Cause": "Failed to merge transcriptions from chunks"
+    #             }
+    #           }
+    #         }
+    #       - PodcastChunkTranscribeArn: !GetAtt PodcastChunkTranscribeLambdaFunction.Arn
+    #         PodcastMergeTranscribeArn: !GetAtt PodcastMergeTranscribeLambdaFunction.Arn
+    
+    # StepFunctionsExecutionRole:
+    #   Type: AWS::IAM::Role
+    #   Properties:
+    #     AssumeRolePolicyDocument:
+    #       Version: '2012-10-17'
+    #       Statement:
+    #         - Effect: Allow
+    #           Principal:
+    #             Service: states.amazonaws.com
+    #           Action: sts:AssumeRole
+    #     Policies:
+    #       - PolicyName: AllowLambdaInvocation
+    #         PolicyDocument:
+    #           Version: '2012-10-17'
+    #           Statement:
+    #             - Effect: Allow
+    #               Action:
+    #                 - lambda:InvokeFunction
+    #               Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:pod-block-worker-*"
+
+plugins:
+  - serverless-lift
