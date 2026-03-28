@@ -3,7 +3,7 @@ import { Episode } from "../types/episode"
 import { sqsHandler, transactionStatus } from "../utils/transactionHandler"
 import { DynamoDBHandler } from "../utils/dynamoDBHandler"
 import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3"
-import { SFNClient, StartExecutionCommand } from "@aws-sdk/client-sfn"
+import { SQSClient, SendMessageCommand } from "@aws-sdk/client-sqs"
 import * as fs from "fs"
 import * as path from "path"
 import axios from "axios"
@@ -12,7 +12,7 @@ import ffmpegStatic from "ffmpeg-static"
 import { chunkWavFile, extractWavChunk, AudioChunk } from "../utils/audioChunker"
 
 const s3Client = new S3Client({});
-const sfnClient = new SFNClient({});
+const sqsClient = new SQSClient({});
 const episodeDb = new DynamoDBHandler(Episode, "PodBlock-Episode");
 
 // Set ffmpeg path from ffmpeg-static
@@ -142,18 +142,33 @@ const PodcastPipelineHandlerDef: sqsHandler = {
                 chunks_metadata: chunkingResult.chunks
             });
 
-            // Trigger Step Functions state machine to orchestrate chunk transcriptions
-            const stateMachineArn = process.env.TRANSCRIPTION_STATE_MACHINE_ARN;
-            if (!stateMachineArn) {
-                throw new Error("TRANSCRIPTION_STATE_MACHINE_ARN environment variable not set");
+            // Trigger chunk transcriptions via SQS
+            const queueUrl = process.env.QUEUE_URL;
+            if (!queueUrl) {
+                throw new Error("QUEUE_URL environment variable not set");
             }
 
-            console.log(`[${episodeId}] Starting Step Functions execution`);
-            await sfnClient.send(new StartExecutionCommand({
-                stateMachineArn,
-                input: JSON.stringify(pipelineResult),
-                name: `transcribe-${episodeId}-${Date.now()}`
-            }));
+            console.log(`[${episodeId}] Sending ${chunkingResult.totalChunks} chunk transcription messages to SQS`);
+            
+            // Send individual chunk transcription messages
+            for (const chunk of chunkingResult.chunks) {
+                await sqsClient.send(new SendMessageCommand({
+                    QueueUrl: queueUrl,
+                    MessageBody: JSON.stringify({
+                        episodeId,
+                        podcastId,
+                        chunkIndex: chunk.chunkIndex,
+                        s3Key: chunk.s3Key,
+                        totalChunks: chunkingResult.totalChunks
+                    }),
+                    MessageAttributes: {
+                        eventType: {
+                            StringValue: "Podcast:ChunkTranscription",
+                            DataType: "String"
+                        }
+                    }
+                }));
+            }
 
             console.log(`[${episodeId}] Pipeline completed successfully`);
             return { id: episodeId, status: transactionStatus.Transcribing };

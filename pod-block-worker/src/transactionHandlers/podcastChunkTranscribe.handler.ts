@@ -1,18 +1,24 @@
 import { S3Client, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3"
+import { SQSRecord } from "aws-lambda"
 import { nodewhisper } from "nodejs-whisper"
+import { sqsHandler, transactionStatus } from "../utils/transactionHandler"
 import * as fs from "fs"
 import * as path from "path"
+import * as z from "zod"
 import { Readable } from "stream"
 
 const s3Client = new S3Client({});
 
-export interface ChunkTranscriptionInput {
-    episodeId: string;
-    podcastId: string;
-    chunkIndex: number;
-    s3Key: string;
-    totalChunks: number;
-}
+// Define the event schema for chunk transcription
+const ChunkTranscriptionSchema = z.object({
+    episodeId: z.string(),
+    podcastId: z.string(),
+    chunkIndex: z.number(),
+    s3Key: z.string(),
+    totalChunks: z.number()
+});
+
+export type ChunkTranscriptionInput = z.infer<typeof ChunkTranscriptionSchema>;
 
 export interface ChunkTranscriptionOutput {
     episodeId: string;
@@ -26,8 +32,8 @@ export interface ChunkTranscriptionOutput {
 }
 
 /**
- * Lambda handler for transcribing a single WAV chunk
- * Triggered by Step Functions for parallel execution
+ * Transcribes a single WAV chunk
+ * Triggered via SQS event "Podcast:ChunkTranscription"
  */
 export const transcribeChunk = async (
     input: ChunkTranscriptionInput
@@ -123,8 +129,23 @@ export const transcribeChunk = async (
 };
 
 /**
- * For use as a Lambda handler wrapper
+ * SQS Handler for chunk transcription events
  */
-export const handler = async (event: ChunkTranscriptionInput): Promise<ChunkTranscriptionOutput> => {
-    return transcribeChunk(event);
+const PodcastChunkTranscribeHandlerDef: sqsHandler = {
+    eventType: "Podcast:ChunkTranscription",
+    eventSchema: ChunkTranscriptionSchema,
+    handle: async (record: SQSRecord) => {
+        const input = JSON.parse(record.body) as ChunkTranscriptionInput;
+        const { episodeId } = input;
+        
+        try {
+            await transcribeChunk(input);
+            return { id: episodeId, status: transactionStatus.Processing };
+        } catch (error) {
+            console.error(`[${episodeId}] Error in chunk transcription:`, error);
+            return { id: episodeId, status: transactionStatus.Error };
+        }
+    }
 };
+
+export const PodcastChunkTranscribeHandler = PodcastChunkTranscribeHandlerDef;

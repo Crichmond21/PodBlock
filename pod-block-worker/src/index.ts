@@ -1,6 +1,9 @@
 import { APIGatewayProxyEventV2, SQSEvent } from "aws-lambda";
 import { TransactionHandler } from "./utils/transactionHandler";
 import { PodcastPublishHandler } from "./transactionHandlers/podcastPublish.handler";
+import { PodcastPipelineHandler } from "./transactionHandlers/podcastPipeline.handler";
+import { PodcastChunkTranscribeHandler } from "./transactionHandlers/podcastChunkTranscribe.handler";
+import { PodcastMergeTranscribeHandler } from "./transactionHandlers/podcastMergeTranscribe.handler";
 import { RestHandler } from "./utils/restHandler";
 import { PodcastHandler } from "./restHandlers/podcast.handler";
 import { ProducerHandler } from "./restHandlers/producer.handler";
@@ -34,7 +37,16 @@ const consumer = async (event: SQSEvent) => {
     transactionHandler = new TransactionHandler();
 
     // Podcast:Published -> Add to DB and start Speak to Text Extraction
-    transactionHandler.register(PodcastPublishHandler)
+    transactionHandler.register(PodcastPublishHandler);
+    
+    // Podcast:Pipeline -> Download, convert, and chunk audio
+    transactionHandler.register(PodcastPipelineHandler);
+    
+    // Podcast:ChunkTranscription -> Transcribe individual chunks
+    transactionHandler.register(PodcastChunkTranscribeHandler);
+    
+    // Podcast:MergeTranscription -> Merge chunk transcriptions into final output
+    transactionHandler.register(PodcastMergeTranscribeHandler);
   }
 
   return transactionHandler.handle(event);

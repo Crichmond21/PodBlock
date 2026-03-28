@@ -1,22 +1,28 @@
 import { S3Client, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3"
+import { SQSRecord } from "aws-lambda"
 import { DynamoDBHandler } from "../utils/dynamoDBHandler"
 import { Episode } from "../types/episode"
-import { transactionStatus } from "../utils/transactionHandler"
+import { sqsHandler, transactionStatus } from "../utils/transactionHandler"
 import { mergeTranscriptions } from "../utils/audioChunker"
-import * as fs from "fs"
-import * as path from "path"
+import * as z from "zod"
 import { Readable } from "stream"
 
 const s3Client = new S3Client({});
 const episodeDb = new DynamoDBHandler(Episode, "PodBlock-Episode");
 
-export interface MergeTranscriptionInput {
-    episodeId: string;
-    podcastId: string;
-    s3KeyPrefix: string;
-    chunks: Array<{ chunkIndex: number; s3Key: string }>;
-    totalChunks: number;
-}
+// Define the event schema for merge transcription
+const MergeTranscriptionSchema = z.object({
+    episodeId: z.string(),
+    podcastId: z.string(),
+    s3KeyPrefix: z.string(),
+    chunks: z.array(z.object({
+        chunkIndex: z.number(),
+        s3Key: z.string()
+    })),
+    totalChunks: z.number()
+});
+
+export type MergeTranscriptionInput = z.infer<typeof MergeTranscriptionSchema>;
 
 export interface MergeTranscriptionOutput {
     episodeId: string;
@@ -29,6 +35,7 @@ export interface MergeTranscriptionOutput {
 
 /**
  * Merges transcriptions from all chunks and produces final output
+ * Triggered via SQS event "Podcast:MergeTranscription"
  */
 export const mergeChunkTranscriptions = async (
     input: MergeTranscriptionInput
@@ -151,8 +158,23 @@ export const mergeChunkTranscriptions = async (
 };
 
 /**
- * For use as a Lambda handler wrapper
+ * SQS Handler for merge transcription events
  */
-export const handler = async (event: MergeTranscriptionInput): Promise<MergeTranscriptionOutput> => {
-    return mergeChunkTranscriptions(event);
+const PodcastMergeTranscribeHandlerDef: sqsHandler = {
+    eventType: "Podcast:MergeTranscription",
+    eventSchema: MergeTranscriptionSchema,
+    handle: async (record: SQSRecord) => {
+        const input = JSON.parse(record.body) as MergeTranscriptionInput;
+        const { episodeId } = input;
+        
+        try {
+            await mergeChunkTranscriptions(input);
+            return { id: episodeId, status: transactionStatus.Succeess };
+        } catch (error) {
+            console.error(`[${episodeId}] Error in merge transcription:`, error);
+            return { id: episodeId, status: transactionStatus.Error };
+        }
+    }
 };
+
+export const PodcastMergeTranscribeHandler = PodcastMergeTranscribeHandlerDef;

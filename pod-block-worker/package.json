@@ -6,7 +6,7 @@
   "license": "MIT",
   "scripts": {
     "test": "jest --coverage",
-    "publish": "bash ./build-and-push-docker.sh",
+    "publish": "bash ./build-all.sh",
     "deploy": "sls deploy"
   },
   "dependencies": {
