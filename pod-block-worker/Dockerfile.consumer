@@ -1,13 +1,22 @@
 FROM public.ecr.aws/lambda/nodejs:20
 
+# Update dnf package manager
+RUN dnf update -y
+
+# Install build-essential (make tools) required by nodejs-whisper
+RUN dnf install -y gcc gcc-c++ make cmake git
+
+# Install python3 (also required by nodejs-whisper)
+RUN dnf install -y python3
+
+# Clean up dnf cache to reduce image size
+RUN dnf clean all
+
 # Copy package files
 COPY package*.json ./
 
 # Install Node dependencies (includes dev dependencies needed for TypeScript compilation)
 RUN npm install
-
-# Download Whisper models using nodejs-whisper
-RUN npx nodejs-whisper download
 
 # Copy source code
 COPY src/ ./src/
@@ -19,6 +28,14 @@ RUN npm install -g typescript && \
 
 # Copy the compiled files to Lambda handler location
 RUN cp -r dist/* ${LAMBDA_TASK_ROOT}/
+
+# Copy models and build whisper-cli (dumb we have to do this)
+COPY models/ggml-base.en.bin node_modules/nodejs-whisper/cpp/whisper.cpp/models
+WORKDIR /var/task/node_modules/nodejs-whisper/cpp/whisper.cpp
+RUN cmake -B build
+RUN cmake --build build -j --config Release
+
+WORKDIR /var/task
 
 # Set the CMD to the Lambda handler for consumer
 CMD [ "index.consumer" ]
