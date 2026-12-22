@@ -1,4 +1,4 @@
-import { SQSEvent, SQSRecord } from "aws-lambda";
+import { SQSBatchItemFailure, SQSBatchResponse, SQSEvent, SQSRecord } from "aws-lambda";
 import { z } from 'zod';
 
 export enum transactionStatus {
@@ -27,8 +27,10 @@ export class TransactionHandler {
         this.handlers.push(handler)
     }
 
-    async handle(event: SQSEvent) {
+    async handle(event: SQSEvent): Promise<SQSBatchResponse> {
         console.log('Handling request');
+
+        const batchItemFailures: SQSBatchItemFailure[] = [];
 
         for (const record of event.Records) {
             const eventType = record.messageAttributes['eventType']?.stringValue;
@@ -42,13 +44,20 @@ export class TransactionHandler {
 
             if (handler) {
                 try {
-                    await handler.handle(record);
+                    const result = await handler.handle(record);
+                    if (result.status === transactionStatus.Error) {
+                        console.error(`Handler returned Error status for eventType ${eventType} (messageId=${record.messageId})`);
+                        batchItemFailures.push({ itemIdentifier: record.messageId });
+                    }
                 } catch (error) {
-                    console.error(`Error processing eventType ${eventType}:`, error);
+                    console.error(`Error processing eventType ${eventType} (messageId=${record.messageId}):`, error);
+                    batchItemFailures.push({ itemIdentifier: record.messageId });
                 }
             } else {
                 console.warn(`No handler found for eventType: ${eventType}`);
             }
         }
+
+        return { batchItemFailures };
     }
 }

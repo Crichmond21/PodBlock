@@ -1,13 +1,13 @@
 import { SQSClient, SendMessageCommand } from "@aws-sdk/client-sqs";
 import { apiCallHandler } from "../utils/restHandler";
-import { PodcastPublishHandler } from "../transactionHandlers/podcastPublish.handler";
+import { PodcastPipelineHandler } from "../transactionHandlers/podcastPipeline.handler";
 import { sqsHandler } from "../utils/transactionHandler";
 
 const sqs = new SQSClient();
 
 // List of all transaction handlers to support event lookup
 const transactionHandlers: sqsHandler[] = [
-    PodcastPublishHandler
+    PodcastPipelineHandler
 ];
 
 export const ProducerHandler: apiCallHandler = {

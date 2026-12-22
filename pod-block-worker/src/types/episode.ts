@@ -14,7 +14,12 @@ export type AudioChunkType = z.infer<typeof AudioChunkSchema>;
 export const Episode = z.object({
     title: z.string(),
     description: z.string(),
-    date_published: z.coerce.date(),
+    date_published: z
+        .union([z.string(), z.date()])
+        .refine((val) => !Number.isNaN(new Date(val).getTime()), {
+            message: "Invalid date_published value"
+        })
+        .transform((val) => new Date(val).toISOString()),
     mp3_rss_link: z.url(),
     extraction_status: z.enum([
         transactionStatus.NotStarted,

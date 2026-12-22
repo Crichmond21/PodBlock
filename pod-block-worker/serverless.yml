@@ -15,6 +15,7 @@ provider:
           Action: 
             - dynamodb:GetItem
             - dynamodb:PutItem
+            - dynamodb:UpdateItem
             - dynamodb:BatchGetItem
             - dynamodb:Scan
           Resource: "*"
@@ -64,21 +65,32 @@ functions:
   consumer:
     image: ${aws:accountId}.dkr.ecr.${aws:region}.amazonaws.com/pod-block-consumer:latest
     timeout: 900
-    memorySize: 1024
+    memorySize: 3008
+    ephemeralStorageSize: 2048
     architecture: x86_64
     events:
       - sqs:
           arn: "arn:aws:sqs:us-east-1:${aws:accountId}:pod-block-podcast-queue"
-          batchSize: 10
+          batchSize: 1
+          functionResponseType: ReportBatchItemFailures
 
 resources:
   Resources:
+    PodcastDeadLetterQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: pod-block-podcast-dlq
+        MessageRetentionPeriod: 1209600
+
     PodcastQueue:
       Type: AWS::SQS::Queue
       Properties:
         QueueName: pod-block-podcast-queue
-        VisibilityTimeout: 900
+        VisibilityTimeout: 1080
         MessageRetentionPeriod: 86400
+        RedrivePolicy:
+          deadLetterTargetArn: !GetAtt PodcastDeadLetterQueue.Arn
+          maxReceiveCount: 3
 
     Episode:
       Type: AWS::DynamoDB::Table

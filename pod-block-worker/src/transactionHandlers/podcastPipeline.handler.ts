@@ -159,7 +159,8 @@ const PodcastPipelineHandlerDef: sqsHandler = {
                         podcastId,
                         chunkIndex: chunk.chunkIndex,
                         s3Key: chunk.s3Key,
-                        totalChunks: chunkingResult.totalChunks
+                        totalChunks: chunkingResult.totalChunks,
+                        durationSeconds: chunk.durationSeconds
                     }),
                     MessageAttributes: {
                         eventType: {

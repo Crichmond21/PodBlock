@@ -3,7 +3,11 @@ import { SQSRecord } from "aws-lambda"
 import { DynamoDBHandler } from "../utils/dynamoDBHandler"
 import { Episode } from "../types/episode"
 import { sqsHandler, transactionStatus } from "../utils/transactionHandler"
-import { mergeTranscriptions } from "../utils/audioChunker"
+import {
+    mergeTranscriptions,
+    NormalizedTranscription,
+    normalizeWhisperOutput
+} from "../utils/audioChunker"
 import * as z from "zod"
 import { Readable } from "stream"
 
@@ -17,7 +21,8 @@ const MergeTranscriptionSchema = z.object({
     s3KeyPrefix: z.string(),
     chunks: z.array(z.object({
         chunkIndex: z.number(),
-        s3Key: z.string()
+        s3Key: z.string(),
+        durationSeconds: z.number().positive().optional()
     })),
     totalChunks: z.number()
 });
@@ -45,8 +50,16 @@ export const mergeChunkTranscriptions = async (
     try {
         console.log(`[${episodeId}] Starting merge transcription for ${totalChunks} chunks`);
 
+        const durationByIndex = new Map<number, number | undefined>(
+            chunks.map((chunk): [number, number | undefined] => [
+                chunk.chunkIndex,
+                chunk.durationSeconds
+            ])
+        );
+
         // Step 1: Fetch all chunk transcriptions from S3
-        const transcriptionJsons: Array<{ text: string; segments?: any[] }> = [];
+        const transcriptionJsons: NormalizedTranscription[] = [];
+        const chunkDurationsSeconds: Array<number | undefined> = [];
 
         for (let i = 0; i < totalChunks; i++) {
             const chunkTranscriptionKey = `${podcastId}/${episodeId}/transcriptions/chunk_${i}.json`;
@@ -71,15 +84,19 @@ export const mergeChunkTranscriptions = async (
             });
 
             const transcriptionText = textChunks.join('');
-            const transcriptionJson = JSON.parse(transcriptionText);
-            transcriptionJsons.push(transcriptionJson);
+            const normalizedChunk = normalizeWhisperOutput(
+                JSON.parse(transcriptionText),
+                durationByIndex.get(i)
+            );
+            transcriptionJsons.push(normalizedChunk);
+            chunkDurationsSeconds.push(durationByIndex.get(i) ?? normalizedChunk.durationSeconds);
 
-            console.log(`[${episodeId}] Chunk ${i} transcription fetched (${transcriptionJson.text.length} chars)`);
+            console.log(`[${episodeId}] Chunk ${i} transcription fetched (${normalizedChunk.text.length} chars)`);
         }
 
-        // Step 2: Merge all transcriptions
+        // Step 2: Merge all transcriptions with cumulative time offsets
         console.log(`[${episodeId}] Merging ${totalChunks} transcriptions`);
-        const mergedTranscription = mergeTranscriptions(transcriptionJsons);
+        const mergedTranscription = mergeTranscriptions(transcriptionJsons, chunkDurationsSeconds);
 
         console.log(`[${episodeId}] Merged transcription length: ${mergedTranscription.text.length} characters`);
 
@@ -111,18 +128,16 @@ export const mergeChunkTranscriptions = async (
 
         console.log(`[${episodeId}] Final transcription uploaded successfully`);
 
-        // Step 4: Update Episode in DynamoDB with success status
+        // Step 4: Update Episode in DynamoDB with completion status
         console.log(`[${episodeId}] Updating DynamoDB with completion status`);
-        const episode = await episodeDb.read({ episode_guid: episodeId });
-        
-        if (episode) {
-            await episodeDb.write({
-                ...episode,
+        await episodeDb.updateFields(
+            { episode_guid: episodeId },
+            {
                 extraction_status: transactionStatus.Succeess,
                 transcription_s3_path: finalTranscriptionKey,
                 transcription_completed_at: new Date().toISOString()
-            });
-        }
+            }
+        );
 
         const preview = mergedTranscription.text.substring(0, 200);
         console.log(`[${episodeId}] Merge transcription completed successfully`);
@@ -141,14 +156,13 @@ export const mergeChunkTranscriptions = async (
         
         // Update Episode with error status
         try {
-            const episode = await episodeDb.read({ episode_guid: episodeId });
-            if (episode) {
-                await episodeDb.write({
-                    ...episode,
+            await episodeDb.updateFields(
+                { episode_guid: episodeId },
+                {
                     extraction_status: transactionStatus.Error,
                     error_message: error instanceof Error ? error.message : String(error)
-                });
-            }
+                }
+            );
         } catch (dbError) {
             console.error(`[${episodeId}] Failed to update error status in DynamoDB:`, dbError);
         }
@@ -164,16 +178,11 @@ const PodcastMergeTranscribeHandlerDef: sqsHandler = {
     eventType: "Podcast:MergeTranscription",
     eventSchema: MergeTranscriptionSchema,
     handle: async (record: SQSRecord) => {
-        const input = JSON.parse(record.body) as MergeTranscriptionInput;
+        const input = MergeTranscriptionSchema.parse(JSON.parse(record.body));
         const { episodeId } = input;
         
-        try {
-            await mergeChunkTranscriptions(input);
-            return { id: episodeId, status: transactionStatus.Succeess };
-        } catch (error) {
-            console.error(`[${episodeId}] Error in merge transcription:`, error);
-            return { id: episodeId, status: transactionStatus.Error };
-        }
+        await mergeChunkTranscriptions(input);
+        return { id: episodeId, status: transactionStatus.Succeess };
     }
 };
 
