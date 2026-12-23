@@ -45,6 +45,7 @@ export interface ExtractAdIntervalsOptions {
     overlapSegments?: number;
     maxAttemptsPerWindow?: number;
     preRollSnapSeconds?: number;
+    refineBoundaries?: boolean;
     client?: Pick<BedrockRuntimeClient, "send">;
 }
 
@@ -201,6 +202,31 @@ function splitSegmentBySentences(seg: TranscriptionSegment): TranscriptionSegmen
     return result.length > 0 ? result : [seg];
 }
 
+const AD_LOOP_DEDUP_MIN_RUN = 4;
+
+function collapseWhisperRepetitionRuns(
+    segments: TranscriptionSegment[]
+): TranscriptionSegment[] {
+    const out: TranscriptionSegment[] = [];
+    let runText = "";
+    let runCount = 0;
+
+    for (const seg of segments) {
+        const normalized = seg.text.trim().toLowerCase();
+        if (normalized && normalized === runText) {
+            runCount++;
+            if (runCount <= AD_LOOP_DEDUP_MIN_RUN) {
+                out.push(seg);
+            }
+        } else {
+            runText = normalized;
+            runCount = 1;
+            out.push(seg);
+        }
+    }
+    return out;
+}
+
 /**
  * Formats transcript segments as `#id [timestamp]: text` into overlapping windows bounded by
  * character count. Splits multi-sentence Whisper segments so ad boundaries land cleanly on
@@ -209,8 +235,12 @@ function splitSegmentBySentences(seg: TranscriptionSegment): TranscriptionSegmen
 export function buildTranscriptWindows(
     transcription: NormalizedTranscription,
     maxWindowChars: number = 35_000,
-    overlapSegments: number = 25
-): { windows: TranscriptWindow[]; segmentsById: Map<number, TranscriptionSegment> } {
+    overlapSegments: number = 80
+): {
+    windows: TranscriptWindow[];
+    segmentsById: Map<number, TranscriptionSegment>;
+    orderedSegments: TranscriptionSegment[];
+} {
     const rawSegments: TranscriptionSegment[] = transcription.segments.filter(
         (seg) => seg.text.trim().length > 0 && seg.end > seg.start
     );
@@ -224,12 +254,17 @@ export function buildTranscriptWindows(
     const hasMultipleSentences = rawSegments.some((seg) =>
         /(?<=[.!?])\s+(?=[A-Z])/.test(seg.text.trim())
     );
-    const segments: TranscriptionSegment[] = hasMultipleSentences
+    const expanded: TranscriptionSegment[] = hasMultipleSentences
         ? rawSegments.flatMap(splitSegmentBySentences).map((seg, idx) => ({
               ...seg,
               id: idx,
           }))
         : rawSegments;
+
+    const segments = collapseWhisperRepetitionRuns(expanded).map((seg, idx) => ({
+        ...seg,
+        id: idx,
+    }));
 
     const segmentsById = new Map<number, TranscriptionSegment>();
     const formattedLines: string[] = [];
@@ -274,7 +309,7 @@ export function buildTranscriptWindows(
         startIdx = nextStart;
     }
 
-    return { windows, segmentsById };
+    return { windows, segmentsById, orderedSegments: segments };
 }
 
 const CONFIDENCE_RANK: Record<AdInterval["confidence"], number> = {
@@ -710,6 +745,202 @@ function intervalHasCommercialSignal(
     return COMMERCIAL_TEXT_SIGNAL.test(text);
 }
 
+function buildIntervalRefinementPrompt(
+    podWindow: TranscriptWindow,
+    interval: AdInterval,
+    podcastTitle?: string,
+    episodeTitle?: string,
+    repairError?: string,
+    jsonOnlyFallback: boolean = false
+): { system: string; user: string } {
+    const system = [
+        "You are refining the exact start and end segment boundaries of ONE confirmed podcast advertisement.",
+        "Host-read ads VERY OFTEN begin with a 15–45 second personal story, anecdote, teaser question, or transition BEFORE the sponsor or URL is named (e.g. 'Everybody's got that one person they can never shop for...', 'Here's something that never made sense to me about regular car insurance...', 'If you're listing a car on...', 'Folks taking a break...', or rhetorical hook questions before naming the brand).",
+        "Rules for returning the refined `ad_intervals` array (containing this advertisement cleanly):",
+        "1. Walk BACKWARD line by line before the confirmed sponsor pitch to find the EXACT FIRST sentence where the host finishes the prior topic (or prior ad) and pivots into this ad's opening hook, story, or transition. ALWAYS include the entire opening story/hook even though the brand is not named in those lines.",
+        "2. Walk FORWARD to the exact closing sentence of this ad (URL, promo code, 'terms and conditions apply', 'thanks for supporting...') right BEFORE episode content or another separate topic begins.",
+        "3. NEVER drop this confirmed advertisement. Only exclude lines that clearly belong to normal prior show discussion or a completely different topic afterward.",
+        "4. If the confirmed item is ONLY a brief sponsor intro shoutout right before host Q&A or show conversation (e.g. 'The questions are brought to you by Sean at carsandbids.com'), STOP `endSegmentId` immediately after that sponsor shoutout and exclude the conversation/questions that follow.",
+        "5. IMPORTANT — Do NOT swallow prior episode conversation right before the ad! Banter about cars, reviews, travel, flights, restaurants, or jokes (even right before an abrupt pivot sentence) belongs to the episode, NOT the ad. Start `startSegmentId` precisely at the first transition or hook sentence of the ad itself (e.g., 'Everybody's got that one person they can never shop for...', 'Guys, support of the show is coming in...', 'If you're listing a car on...').",
+        `Respond strictly via the ${TOOL_NAME} tool (or valid JSON if tool invocation is disabled).`,
+    ].join("\n");
+
+    const lines = [
+        podcastTitle ? `Show Name: ${podcastTitle}` : null,
+        episodeTitle ? `Episode Title: ${episodeTitle}` : null,
+        `Confirmed Ad to Refine: sponsor="${interval.sponsor ?? "unknown"}", currently marked around ${formatSegmentTimestamp(interval.startSeconds)}–${formatSegmentTimestamp(interval.endSeconds)} (${interval.reason})`,
+        `Zoomed Transcript Window (segments #${podWindow.startSegmentId}..#${podWindow.endSegmentId}):`,
+        "",
+        podWindow.text,
+    ].filter((v): v is string => v !== null);
+
+    if (repairError) {
+        lines.push(
+            "",
+            jsonOnlyFallback
+                ? `Respond ONLY with raw JSON { "ad_intervals": [...] }. Previous error: ${repairError}`
+                : `Previous output failed validation (${repairError}). Fix and call ${TOOL_NAME} again.`
+        );
+    }
+
+    return { system, user: lines.join("\n") };
+}
+
+async function refineSingleIntervalBoundaries(
+    client: Pick<BedrockRuntimeClient, "send">,
+    modelId: string,
+    interval: AdInterval,
+    orderedSegments: TranscriptionSegment[],
+    segmentsById: Map<number, TranscriptionSegment>,
+    podcastTitle: string | undefined,
+    episodeTitle: string | undefined,
+    maxAttempts: number
+): Promise<{ intervals: AdInterval[]; usage: AdExtractionUsage }> {
+    const sliceStart = Math.max(0, interval.startSeconds - 45);
+    const sliceEnd = interval.endSeconds + 25;
+    const windowSegments = orderedSegments.filter(
+        (s) => s.end >= sliceStart && s.start <= sliceEnd
+    );
+    if (windowSegments.length === 0) {
+        return { intervals: [interval], usage: { inputTokens: 0, outputTokens: 0 } };
+    }
+
+    const podWindow: TranscriptWindow = {
+        windowIndex: 0,
+        startSegmentId: windowSegments[0].id,
+        endSegmentId: windowSegments[windowSegments.length - 1].id,
+        startSeconds: windowSegments[0].start,
+        endSeconds: windowSegments[windowSegments.length - 1].end,
+        text: windowSegments
+            .map(
+                (seg) =>
+                    `#${seg.id} [${formatSegmentTimestamp(seg.start)}]: ${seg.text.trim()}`
+            )
+            .join("\n"),
+    };
+
+    let lastError = "";
+    let useToolChoice = true;
+    const totalUsage: AdExtractionUsage = { inputTokens: 0, outputTokens: 0 };
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const { system, user } = buildIntervalRefinementPrompt(
+            podWindow,
+            interval,
+            podcastTitle,
+            episodeTitle,
+            attempt > 1 ? lastError : undefined,
+            !useToolChoice
+        );
+
+        const command = new ConverseCommand({
+            modelId,
+            system: [{ text: system }],
+            messages: [{ role: "user", content: [{ text: user }] }],
+            inferenceConfig: { temperature: 0, maxTokens: 2048 },
+            ...(useToolChoice
+                ? {
+                      toolConfig: {
+                          tools: [
+                              {
+                                  toolSpec: {
+                                      name: TOOL_NAME,
+                                      description:
+                                          "Records refined advertisement boundaries using exact segment IDs.",
+                                      inputSchema: { json: AD_INTERVALS_JSON_SCHEMA as any },
+                                  },
+                              },
+                          ],
+                          toolChoice: { tool: { name: TOOL_NAME } },
+                      },
+                  }
+                : {}),
+        });
+
+        let response: ConverseCommandOutput;
+        try {
+            response = await client.send(command);
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (
+                msg.includes("ToolUse") ||
+                (err instanceof Error && err.name === "ModelErrorException")
+            ) {
+                useToolChoice = false;
+            }
+            lastError = msg;
+            continue;
+        }
+
+        totalUsage.inputTokens += response.usage?.inputTokens ?? 0;
+        totalUsage.outputTokens += response.usage?.outputTokens ?? 0;
+
+        const rawPayload = extractRawPayloadFromConverse(response);
+        if (rawPayload === undefined) {
+            lastError = "No tool payload or JSON returned during boundary refinement.";
+            continue;
+        }
+
+        const parsed = ModelAdExtractionResultSchema.safeParse(rawPayload);
+        if (!parsed.success) {
+            lastError = parsed.error.issues
+                .map((i) => `${i.path.join(".") || "root"}: ${i.message}`)
+                .join("; ");
+            continue;
+        }
+
+        const resolved: AdInterval[] = [];
+        let rangeError: string | null = null;
+        for (const item of parsed.data.ad_intervals) {
+            if (
+                item.startSegmentId < podWindow.startSegmentId ||
+                item.endSegmentId > podWindow.endSegmentId
+            ) {
+                rangeError = `Segment #${item.startSegmentId}..#${item.endSegmentId} outside [#${podWindow.startSegmentId}..#${podWindow.endSegmentId}].`;
+                break;
+            }
+            const rawStart = segmentsById.get(item.startSegmentId);
+            const endSeg = segmentsById.get(item.endSegmentId);
+            if (!rawStart || !endSeg) {
+                rangeError = "Missing segment ID in refinement output.";
+                break;
+            }
+            const startSeg = snapStartSegmentToLeadIn(
+                segmentsById,
+                item.startSegmentId,
+                podWindow.startSegmentId
+            );
+            resolved.push({
+                startSeconds: startSeg.start,
+                endSeconds: endSeg.end,
+                confidence: item.confidence,
+                adType: item.adType,
+                sponsor: item.sponsor,
+                reason: item.reason,
+            });
+        }
+
+        if (rangeError) {
+            lastError = rangeError;
+            continue;
+        }
+
+        // Guarantee Pass 2 never drops the confirmed Pass-1 ad interval
+        const overlapsOriginal = resolved.some(
+            (r) =>
+                r.endSeconds > interval.startSeconds &&
+                r.startSeconds < interval.endSeconds
+        );
+        if (!overlapsOriginal) {
+            return { intervals: [interval, ...resolved], usage: totalUsage };
+        }
+
+        return { intervals: resolved, usage: totalUsage };
+    }
+
+    return { intervals: [interval], usage: totalUsage };
+}
+
 /**
  * Extracts and validates advertisement intervals from a normalized episode transcription
  * using AWS Bedrock Converse with strict schema enforcement and automatic repair retries.
@@ -723,16 +954,16 @@ export async function extractAdIntervals(
         process.env.AD_EXTRACTION_MODEL_ID ||
         DEFAULT_AD_EXTRACTION_MODEL_ID;
     const maxWindowChars = options.maxWindowChars ?? 35_000;
-    const overlapSegments = options.overlapSegments ?? 25;
+    const overlapSegments = options.overlapSegments ?? 80;
     const maxAttemptsPerWindow = options.maxAttemptsPerWindow ?? 3;
+    const refineBoundaries = options.refineBoundaries ?? true;
     const client = options.client ?? new BedrockRuntimeClient({});
 
-    const { windows, segmentsById } = buildTranscriptWindows(
+    const { windows, segmentsById, orderedSegments } = buildTranscriptWindows(
         transcription,
         maxWindowChars,
         overlapSegments
     );
-    const orderedSegments = Array.from(segmentsById.values());
 
     const rawIntervals: AdInterval[] = [];
     const totalUsage: AdExtractionUsage = { inputTokens: 0, outputTokens: 0 };
@@ -753,14 +984,47 @@ export async function extractAdIntervals(
         totalUsage.outputTokens += result.usage.outputTokens;
     }
 
-    const filteredRaw = rawIntervals.filter((interval) =>
-        intervalHasCommercialSignal(orderedSegments, interval)
+    const filteredPass1 = normalizeAndMergeAdIntervals(
+        rawIntervals.filter((interval) =>
+            intervalHasCommercialSignal(orderedSegments, interval)
+        ),
+        {
+            durationSeconds: transcription.durationSeconds,
+            minConfidence: options.minConfidence ?? "medium",
+            minDurationSeconds: options.minDurationSeconds ?? 6.0,
+            podcastTitle: options.podcastTitle,
+            requireSponsorForNonDynamic: true,
+        }
     );
 
-    const ad_intervals = normalizeAndMergeAdIntervals(filteredRaw, {
+    let finalRaw = filteredPass1;
+    if (refineBoundaries && filteredPass1.length > 0) {
+        const refinedList: AdInterval[] = [];
+        for (const interval of filteredPass1) {
+            const refined = await refineSingleIntervalBoundaries(
+                client,
+                modelId,
+                interval,
+                orderedSegments,
+                segmentsById,
+                options.podcastTitle,
+                options.episodeTitle,
+                maxAttemptsPerWindow
+            );
+            refinedList.push(...refined.intervals);
+            totalUsage.inputTokens += refined.usage.inputTokens;
+            totalUsage.outputTokens += refined.usage.outputTokens;
+        }
+        finalRaw = refinedList.filter((interval) =>
+            intervalHasCommercialSignal(orderedSegments, interval)
+        );
+    }
+
+    const ad_intervals = normalizeAndMergeAdIntervals(finalRaw, {
         durationSeconds: transcription.durationSeconds,
         minConfidence: options.minConfidence ?? "medium",
-        minDurationSeconds: options.minDurationSeconds ?? 10.0,
+        minDurationSeconds: options.minDurationSeconds ?? 6.0,
+        mergeGapSeconds: 6.0,
         podcastTitle: options.podcastTitle,
         requireSponsorForNonDynamic: true,
         preRollSnapSeconds: options.preRollSnapSeconds ?? 25,

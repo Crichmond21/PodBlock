@@ -1,3 +1,4 @@
+import { execFile } from "child_process"
 import { S3Client, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3"
 import { SQSClient, SendMessageCommand } from "@aws-sdk/client-sqs"
 import { SQSRecord } from "aws-lambda"
@@ -18,6 +19,26 @@ import { Readable } from "stream"
 const s3Client = new S3Client({});
 const sqsClient = new SQSClient({});
 const episodeDb = new DynamoDBHandler(Episode, "PodBlock-Episode");
+
+function resolveWhisperBinaryAndModel(): { binPath: string; modelPath: string } | null {
+    const cppDir = path.join(
+        process.cwd(),
+        "node_modules",
+        "nodejs-whisper",
+        "cpp",
+        "whisper.cpp"
+    );
+    const candidates = [
+        path.join(cppDir, "build", "bin", "whisper-cli"),
+        path.join(cppDir, "build", "whisper-cli"),
+    ];
+    const binPath = candidates.find((p) => fs.existsSync(p));
+    const modelPath = path.join(cppDir, "models", "ggml-base.en.bin");
+    if (binPath && fs.existsSync(modelPath)) {
+        return { binPath, modelPath };
+    }
+    return null;
+}
 
 // Define the event schema for chunk transcription
 const ChunkTranscriptionSchema = z.object({
@@ -78,18 +99,51 @@ export const transcribeChunk = async (
 
         console.log(`[${episodeId}:chunk${chunkIndex}] Downloaded chunk: ${(wavBuffer.length / 1024 / 1024).toFixed(2)}MB`);
 
-        // Step 2: Transcribe using nodejs-whisper
-        // Note: nodewhisper() resolves with stdout; with outputInJson (-oj),
-        // whisper-cli writes the JSON transcript to `${tempWavPath}.json`.
+        // Step 2: Transcribe using whisper-cli with -mc 0 (disable cross-window text context so
+        // decoder repetition loops cannot cascade) and -sns (suppress non-speech tokens),
+        // falling back to nodewhisper if binary layout differs.
         console.log(`[${episodeId}:chunk${chunkIndex}] Starting transcription with base.en model`);
-        await nodewhisper(tempWavPath, {
-            modelName: "base.en",
-            removeWavFileAfterTranscription: false, // We'll clean up manually
-            whisperOptions: {
-                language: "en",
-                outputInJson: true
-            }
-        });
+        const whisperBin = resolveWhisperBinaryAndModel();
+        if (whisperBin) {
+            await new Promise<void>((resolve, reject) => {
+                execFile(
+                    whisperBin.binPath,
+                    [
+                        "-mc",
+                        "0",
+                        "-sns",
+                        "-l",
+                        "en",
+                        "-oj",
+                        "-m",
+                        whisperBin.modelPath,
+                        "-f",
+                        tempWavPath,
+                    ],
+                    { maxBuffer: 10 * 1024 * 1024 },
+                    (error, _stdout, stderr) => {
+                        if (error) {
+                            reject(
+                                new Error(
+                                    `whisper-cli failed: ${stderr || error.message}`
+                                )
+                            );
+                            return;
+                        }
+                        resolve();
+                    }
+                );
+            });
+        } else {
+            await nodewhisper(tempWavPath, {
+                modelName: "base.en",
+                removeWavFileAfterTranscription: false,
+                whisperOptions: {
+                    language: "en",
+                    outputInJson: true
+                }
+            });
+        }
 
         const expectedJsonPath = `${tempWavPath}.json`;
         const fallbackJsonPath = tempWavPath.replace(/\.wav$/i, ".json");

@@ -125,6 +125,7 @@ describe("adExtractor", () => {
         const result = await extractAdIntervals(sampleTranscription, {
             modelId: "google.gemma-3-27b-it",
             preRollSnapSeconds: 0,
+            refineBoundaries: false,
             client: mockClient as any,
         });
 
@@ -176,6 +177,7 @@ describe("adExtractor", () => {
         };
 
         const result = await extractAdIntervals(sampleTranscription, {
+            refineBoundaries: false,
             client: mockClient as any,
         });
 
@@ -249,6 +251,7 @@ describe("adExtractor", () => {
         const result = await extractAdIntervals(sampleTranscription, {
             modelId: "google.gemma-3-27b-it",
             preRollSnapSeconds: 0,
+            refineBoundaries: false,
             client: mockClient as any,
         });
 
@@ -341,6 +344,7 @@ describe("adExtractor", () => {
         const result = await extractAdIntervals(sampleTranscription, {
             podcastTitle: "Words and Numbers",
             episodeTitle: "Episode 537: Unionize This",
+            refineBoundaries: false,
             client: mockClient as any,
         });
 
@@ -393,6 +397,7 @@ describe("adExtractor", () => {
         };
 
         const result = await extractAdIntervals(sampleTranscription, {
+            refineBoundaries: false,
             client: mockClient as any,
         });
 
@@ -466,6 +471,7 @@ describe("adExtractor", () => {
 
         const result = await extractAdIntervals(trans, {
             preRollSnapSeconds: 0,
+            refineBoundaries: false,
             client: mockClient as any,
         });
         expect(result.ad_intervals).toHaveLength(1);
@@ -568,7 +574,10 @@ describe("adExtractor", () => {
             }),
         };
 
-        const result = await extractAdIntervals(carChat, { client: mockClient as any });
+        const result = await extractAdIntervals(carChat, {
+            refineBoundaries: false,
+            client: mockClient as any,
+        });
         expect(result.ad_intervals).toHaveLength(1);
         expect(result.ad_intervals[0].sponsor).toBe("Ethos");
     });
@@ -621,9 +630,100 @@ describe("adExtractor", () => {
         };
 
         const result = await extractAdIntervals(preRollTrans, {
+            refineBoundaries: false,
             client: mockClient as any,
         });
         expect(result.ad_intervals).toHaveLength(1);
         expect(result.ad_intervals[0].startSeconds).toBe(0);
+    });
+
+    it("refines coarse Pass-1 intervals backward into story hooks in Pass 2", async () => {
+        const storyTrans: NormalizedTranscription = {
+            durationSeconds: 300,
+            text: "Great V8 sound on that car. Everybody has someone hard to shop for. Get Aura Frames at auraframes.com with code POD. Next topic.",
+            segments: [
+                { id: 0, start: 60, end: 80, text: "Great V8 sound on that car." },
+                { id: 1, start: 80, end: 100, text: "Everybody has someone hard to shop for." },
+                { id: 2, start: 100, end: 130, text: "Get Aura Frames at auraframes.com with code POD." },
+                { id: 3, start: 130, end: 160, text: "Next topic." },
+            ],
+        };
+        const mockClient = {
+            send: jest
+                .fn()
+                .mockResolvedValueOnce({
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 200, outputTokens: 40 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "p1",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 2,
+                                                    endSegmentId: 2,
+                                                    confidence: "high",
+                                                    adType: "host_read",
+                                                    sponsor: "Aura Frames",
+                                                    reason: "Aura CTA",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                })
+                .mockResolvedValueOnce({
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 120, outputTokens: 40 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "p2",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 1,
+                                                    endSegmentId: 2,
+                                                    confidence: "high",
+                                                    adType: "host_read",
+                                                    sponsor: "Aura Frames",
+                                                    reason: "Story hook + Aura CTA",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                }),
+        };
+
+        const result = await extractAdIntervals(storyTrans, {
+            client: mockClient as any,
+        });
+        expect(mockClient.send).toHaveBeenCalledTimes(2);
+        expect(result.ad_intervals).toEqual([
+            {
+                startSeconds: 80,
+                endSeconds: 130,
+                confidence: "high",
+                adType: "host_read",
+                sponsor: "Aura Frames",
+                reason: "Story hook + Aura CTA",
+            },
+        ]);
     });
 });
