@@ -4,6 +4,7 @@ import {
     ApiRequestContext,
     apiCallHandler,
     jsonResponse,
+    parseLimit,
 } from "../utils/restHandler";
 import { safeFetchText } from "../utils/urlValidator";
 
@@ -32,6 +33,51 @@ export interface ParsedPodcastFeed {
     image_url?: string;
     rss_url: string;
     episodes: ParsedFeedEpisode[];
+}
+
+const CACHE_TTL_MS = 120_000;
+const MAX_CACHE_ENTRIES = 100;
+const MAX_FEED_LIMIT = 50;
+const MAX_DESCRIPTION_CHARS = 8000;
+
+interface CacheEntry<T> {
+    value: T;
+    expiresAt: number;
+}
+
+const searchCache = new Map<string, CacheEntry<RegistryPodcastResult[]>>();
+const feedCache = new Map<string, CacheEntry<ParsedPodcastFeed>>();
+
+function getCached<T>(
+    cache: Map<string, CacheEntry<T>>,
+    key: string
+): T | undefined {
+    const entry = cache.get(key);
+    if (!entry) return undefined;
+    if (Date.now() >= entry.expiresAt) {
+        cache.delete(key);
+        return undefined;
+    }
+    return entry.value;
+}
+
+function setCached<T>(
+    cache: Map<string, CacheEntry<T>>,
+    key: string,
+    value: T
+): void {
+    if (cache.size >= MAX_CACHE_ENTRIES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) {
+            cache.delete(oldestKey);
+        }
+    }
+    cache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
+}
+
+export function clearRegistryCache(): void {
+    searchCache.clear();
+    feedCache.clear();
 }
 
 function textValue(val: unknown): string {
@@ -100,6 +146,7 @@ export function parseRssFeedXml(
         const rawDesc =
             textValue(item["itunes:summary"]) ||
             textValue(item.description) ||
+            textValue(item["content:encoded"]) ||
             "";
         const pubRaw = textValue(item.pubDate);
         const pubDate = pubRaw ? new Date(pubRaw) : new Date();
@@ -110,7 +157,7 @@ export function parseRssFeedXml(
         episodes.push({
             raw_guid: rawGuid,
             title,
-            description: stripHtml(rawDesc).slice(0, 500),
+            description: stripHtml(rawDesc).slice(0, MAX_DESCRIPTION_CHARS),
             date_published: datePublished,
             mp3_rss_link: enclosureUrl,
             duration_seconds: parseItunesDuration(item["itunes:duration"]),
@@ -122,7 +169,7 @@ export function parseRssFeedXml(
         author: textValue(channel["itunes:author"]) || undefined,
         description: stripHtml(
             textValue(channel.description) || textValue(channel["itunes:summary"])
-        ).slice(0, 500),
+        ).slice(0, MAX_DESCRIPTION_CHARS),
         image_url: rawImage || undefined,
         rss_url: rssUrl,
         episodes,
@@ -137,6 +184,16 @@ export const SearchPodcastsHandler: apiCallHandler = {
             const q = ctx.queryParams?.q?.trim();
             if (!q) {
                 return jsonResponse(400, { message: "Missing search query parameter q" });
+            }
+
+            const cacheKey = q.toLowerCase();
+            const cachedItems = getCached(searchCache, cacheKey);
+            if (cachedItems) {
+                return jsonResponse(
+                    200,
+                    { items: cachedItems },
+                    { "Cache-Control": "private, max-age=60" }
+                );
             }
 
             const response = await axios.get("https://itunes.apple.com/search", {
@@ -172,7 +229,12 @@ export const SearchPodcastsHandler: apiCallHandler = {
                     source: "itunes" as const,
                 }));
 
-            return jsonResponse(200, { items });
+            setCached(searchCache, cacheKey, items);
+            return jsonResponse(
+                200,
+                { items },
+                { "Cache-Control": "private, max-age=60" }
+            );
         } catch (error) {
             console.error("Error searching podcast registry:", error);
             return jsonResponse(502, {
@@ -192,12 +254,19 @@ export const FetchPodcastFeedHandler: apiCallHandler = {
                 return jsonResponse(400, { message: "Missing rssUrl query parameter" });
             }
 
-            const limitParam = ctx.queryParams?.limit
-                ? Number(ctx.queryParams.limit)
-                : 15;
-            const limit = Number.isFinite(limitParam)
-                ? Math.max(1, Math.min(50, limitParam))
-                : 15;
+            const limit = parseLimit(ctx.queryParams?.limit, 15, MAX_FEED_LIMIT);
+
+            const cachedFeed = getCached(feedCache, rssUrl);
+            if (cachedFeed) {
+                return jsonResponse(
+                    200,
+                    {
+                        ...cachedFeed,
+                        episodes: cachedFeed.episodes.slice(0, limit),
+                    },
+                    { "Cache-Control": "private, max-age=60" }
+                );
+            }
 
             let xml: string;
             try {
@@ -218,8 +287,16 @@ export const FetchPodcastFeedHandler: apiCallHandler = {
                 });
             }
 
-            const feed = parseRssFeedXml(xml, rssUrl, limit);
-            return jsonResponse(200, feed);
+            const fullFeed = parseRssFeedXml(xml, rssUrl, MAX_FEED_LIMIT);
+            setCached(feedCache, rssUrl, fullFeed);
+            return jsonResponse(
+                200,
+                {
+                    ...fullFeed,
+                    episodes: fullFeed.episodes.slice(0, limit),
+                },
+                { "Cache-Control": "private, max-age=60" }
+            );
         } catch (error) {
             console.error("Error parsing podcast RSS feed:", error);
             return jsonResponse(400, {

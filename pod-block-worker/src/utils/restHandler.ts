@@ -24,15 +24,33 @@ export interface apiCallHandler {
     handle: (ctx: ApiRequestContext) => Promise<ApiResponse>;
 }
 
-export function jsonResponse(statusCode: number, data?: unknown): ApiResponse {
+export function jsonResponse(
+    statusCode: number,
+    data?: unknown,
+    extraHeaders?: Record<string, string>
+): ApiResponse {
     if (statusCode === 204 || data === undefined) {
-        return { statusCode };
+        return extraHeaders ? { statusCode, headers: extraHeaders } : { statusCode };
     }
     return {
         statusCode,
-        headers: { "Content-Type": "application/json" },
+        headers: {
+            "Content-Type": "application/json",
+            ...extraHeaders,
+        },
         body: JSON.stringify(data),
     };
+}
+
+export function parseLimit(
+    raw: string | undefined,
+    defaultLimit: number,
+    maxLimit: number
+): number {
+    const num = raw ? Number(raw) : defaultLimit;
+    return Number.isFinite(num)
+        ? Math.max(1, Math.min(maxLimit, num))
+        : defaultLimit;
 }
 
 /**

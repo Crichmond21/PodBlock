@@ -1,8 +1,14 @@
+import axios from "axios";
 import {
     assertSafeExternalUrl,
+    DEFAULT_MAX_REDIRECTS,
     isPrivateOrReservedIp,
+    safeFetchText,
 } from "../utils/urlValidator";
 import { computeDeterministicEpisodeId } from "../utils/episodeId";
+
+jest.mock("axios");
+const mockedAxios = axios as unknown as jest.Mock;
 
 describe("urlValidator (SSRF protection)", () => {
     it("flags private, loopback, link-local IMDS, and CGNAT IPs", () => {
@@ -46,6 +52,47 @@ describe("urlValidator (SSRF protection)", () => {
             async () => [{ address: "151.101.1.69", family: 4 }]
         );
         expect(url.hostname).toBe("cdn.example.com");
+    });
+
+    it("follows >5 tracking redirect hops up to DEFAULT_MAX_REDIRECTS", async () => {
+        expect(DEFAULT_MAX_REDIRECTS).toBe(15);
+        let hop = 0;
+        mockedAxios.mockImplementation(async () => {
+            hop += 1;
+            if (hop <= 8) {
+                return {
+                    status: 302,
+                    headers: { location: `https://hop${hop}.example.com/ep.mp3` },
+                    data: "",
+                };
+            }
+            return {
+                status: 200,
+                headers: {},
+                data: "<rss>ok</rss>",
+            };
+        });
+
+        const text = await safeFetchText("https://start.example.com/ep.mp3", {
+            dnsLookup: async () => [{ address: "151.101.1.69", family: 4 }],
+        });
+        expect(text).toBe("<rss>ok</rss>");
+        expect(hop).toBe(9);
+    });
+
+    it("rejects redirect loops exceeding maxRedirects", async () => {
+        mockedAxios.mockImplementation(async () => ({
+            status: 302,
+            headers: { location: "https://loop.example.com/ep.mp3" },
+            data: "",
+        }));
+
+        await expect(
+            safeFetchText("https://loop.example.com/ep.mp3", {
+                maxRedirects: 2,
+                dnsLookup: async () => [{ address: "151.101.1.69", family: 4 }],
+            })
+        ).rejects.toThrow(/Exceeded maximum redirects \(2\)/);
     });
 });
 

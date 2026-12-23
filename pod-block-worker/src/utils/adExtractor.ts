@@ -36,8 +36,11 @@ export interface ExtractAdIntervalsOutput {
 
 export interface ExtractAdIntervalsOptions {
     modelId?: string;
+    podcastTitle?: string;
     episodeTitle?: string;
     episodeDescription?: string;
+    minConfidence?: AdInterval["confidence"];
+    minDurationSeconds?: number;
     maxWindowChars?: number;
     overlapSegments?: number;
     maxAttemptsPerWindow?: number;
@@ -75,7 +78,7 @@ const AD_INTERVALS_JSON_SCHEMA = {
         ad_intervals: {
             type: "array",
             description:
-                "Ordered list of advertisement, sponsorship, or self-promo intervals detected in this transcript window. Return an empty array if no ads are present.",
+                "Ordered list of unambiguous commercial advertisement, paid sponsorship, or third-party promo intervals detected in this transcript window. Return an empty array [] if no ads are present.",
             items: {
                 type: "object",
                 properties: {
@@ -92,7 +95,8 @@ const AD_INTERVALS_JSON_SCHEMA = {
                     confidence: {
                         type: "string",
                         enum: ["high", "medium", "low"],
-                        description: "Confidence that this interval is an advertisement or promo.",
+                        description:
+                            "Use 'high' for clear commercial reads/ads with sponsor names or CTAs, 'medium' only when promotional intent is clear; omit uncertain segments instead of emitting 'low'.",
                     },
                     adType: {
                         type: "string",
@@ -107,12 +111,13 @@ const AD_INTERVALS_JSON_SCHEMA = {
                     },
                     sponsor: {
                         type: "string",
-                        description: "Brand, product, or podcast being promoted, if identifiable.",
+                        description:
+                            "Commercial brand, product, service, or external promoted show. Omit if unclear (never put the podcast's own show name or 'N/A').",
                     },
                     reason: {
                         type: "string",
                         description:
-                            "Brief explanation of why this interval was classified as an ad (e.g. promo code, CTA URL, sponsor transition).",
+                            "Brief explanation of the commercial pitch and exact CTA (e.g. promo code, website URL, sign-up/visit instruction).",
                     },
                 },
                 required: [
@@ -200,18 +205,66 @@ const CONFIDENCE_RANK: Record<AdInterval["confidence"], number> = {
     low: 1,
 };
 
+const PLACEHOLDER_SPONSORS = new Set([
+    "n/a",
+    "na",
+    "none",
+    "null",
+    "unknown",
+    "-",
+]);
+
+function normalizeSponsorName(raw?: string): string | undefined {
+    const trimmed = raw?.trim();
+    if (!trimmed) return undefined;
+    if (PLACEHOLDER_SPONSORS.has(trimmed.toLowerCase())) {
+        return undefined;
+    }
+    return trimmed;
+}
+
+export interface NormalizeAdIntervalsOptions {
+    durationSeconds?: number;
+    mergeGapSeconds?: number;
+    minDurationSeconds?: number;
+    minConfidence?: AdInterval["confidence"];
+    podcastTitle?: string;
+}
+
 /**
  * Clamps, validates, sorts, and merges overlapping or nearly-adjacent ad intervals.
  */
 export function normalizeAndMergeAdIntervals(
     intervals: AdInterval[],
-    durationSeconds?: number,
-    mergeGapSeconds: number = 2.0,
-    minDurationSeconds: number = 1.0
+    durationSecondsOrOptions?: number | NormalizeAdIntervalsOptions,
+    mergeGapSecondsArg: number = 2.0,
+    minDurationSecondsArg: number = 1.0
 ): AdInterval[] {
+    const opts: NormalizeAdIntervalsOptions =
+        typeof durationSecondsOrOptions === "object" && durationSecondsOrOptions !== null
+            ? durationSecondsOrOptions
+            : {
+                  durationSeconds:
+                      typeof durationSecondsOrOptions === "number"
+                          ? durationSecondsOrOptions
+                          : undefined,
+                  mergeGapSeconds: mergeGapSecondsArg,
+                  minDurationSeconds: minDurationSecondsArg,
+              };
+
+    const durationSeconds = opts.durationSeconds;
+    const mergeGapSeconds = opts.mergeGapSeconds ?? 2.0;
+    const minDurationSeconds = opts.minDurationSeconds ?? 1.0;
+    const minConfidenceRank = CONFIDENCE_RANK[opts.minConfidence ?? "low"];
+    const normalizedShowTitle = opts.podcastTitle?.trim().toLowerCase();
+
     const cleaned: AdInterval[] = [];
 
     for (const item of intervals) {
+        if (CONFIDENCE_RANK[item.confidence] < minConfidenceRank) {
+            continue;
+        }
+
         const startSeconds = Math.max(0, Number(item.startSeconds.toFixed(3)));
         const rawEnd =
             typeof durationSeconds === "number" && durationSeconds > 0
@@ -223,11 +276,22 @@ export function normalizeAndMergeAdIntervals(
             continue;
         }
 
+        const sponsor = normalizeSponsorName(item.sponsor);
+        if (
+            normalizedShowTitle &&
+            sponsor &&
+            sponsor.toLowerCase() === normalizedShowTitle &&
+            item.adType === "sponsor_mention" &&
+            item.confidence !== "high"
+        ) {
+            continue;
+        }
+
         cleaned.push({
             ...item,
             startSeconds,
             endSeconds,
-            sponsor: item.sponsor?.trim() || undefined,
+            sponsor,
             reason: item.reason.trim(),
         });
     }
@@ -269,20 +333,30 @@ export function normalizeAndMergeAdIntervals(
 
 function buildPrompts(
     window: TranscriptWindow,
+    podcastTitle?: string,
     episodeTitle?: string,
     episodeDescription?: string,
     repairError?: string
 ): { system: string; user: string } {
     const system = [
-        "You are a precise podcast audio editor analyzing a transcript to detect advertisement intervals so they can be cut from the audio.",
+        "You are a conservative, high-precision podcast audio editor detecting commercial advertisements to remove from episode audio.",
+        "Precision matters more than recall: false positives delete genuine episode conversation. Many podcast episodes contain ZERO ads—returning an empty `ad_intervals` array is normal and expected when no ads appear.",
         "Each line begins with a segment ID like `#123: ...`.",
-        "Identify all paid sponsorships, dynamically inserted ads, host-read ad breaks, and commercial promo reads (e.g. 'sponsored by', promo codes, discount URLs, abrupt off-topic pitches with a call-to-action).",
-        "Do NOT mark normal podcast conversation about brands, products, cars, or listener emails/shoutouts as ads unless it is genuinely an advertisement or paid sponsorship read.",
-        "Include the full ad read from its opening transition line to the closing call-to-action/disclaimer line using exact segment IDs from this window.",
+        "ONLY mark segments that are unambiguous paid sponsorships, dynamically inserted commercials, host-read ad spots, or explicit commercial promo reads that contain a clear call-to-action (CTA) or unmistakable third-party commercial pitch (such as a website URL like brand.com/show, promo/discount code, purchase/free-trial/download/visit instruction, or explicit 'sponsored by' / 'brought to you by' commercial message).",
+        "If an interval has NO clear spoken commercial call-to-action (CTA) or identifiable commercial advertiser pitch, omit it.",
+        "Strict exclusions — NEVER mark any of the following as ads:",
+        "- The podcast's own show name, title, host introductions, or episode sign-offs (e.g. 'This is [Show Name]', 'Thanks for listening', 'See you next week').",
+        "- Inside jokes, sarcastic/parody 'brought to you by' shoutouts to hosts/friends/crew, humorous fake business ideas, or casual banter/merch mentions that lack a concrete external URL, promo code, or actionable commercial CTA.",
+        "- Discussion, analysis, debate, praise, or commentary about topics, guests, books, industries, policies, brands, cars, or current events related to the Episode Title or Episode Description—even if speakers sound supportive or persuasive.",
+        "- Speculative or thematic interpretations (e.g. labeling hosts' discussion of workplace issues, politics, or ideas as a 'subtle promotion' when no commercial sponsor or CTA exists).",
+        "Use Show Name, Episode Title, and Episode Description as grounding context: topics, chapters, and guests listed in the metadata are episode content (NOT ads), whereas explicit sponsors or promo links listed in the description help confirm real sponsor reads ONLY when that sponsor/offer is actually spoken in those transcript segments (never infer or hallucinate a sponsor from metadata alone).",
+        "Do NOT emit low-confidence guesses—if you are not confident a segment is a real commercial ad or sponsor read, omit it.",
+        "Include the full ad read from its opening transition line to its closing call-to-action/disclaimer line using exact segment IDs from this window.",
         `You MUST respond by calling the ${TOOL_NAME} tool conforming strictly to its JSON schema.`,
     ].join("\n");
 
     const metadataLines: string[] = [];
+    if (podcastTitle) metadataLines.push(`Show Name: ${podcastTitle}`);
     if (episodeTitle) metadataLines.push(`Episode Title: ${episodeTitle}`);
     if (episodeDescription) metadataLines.push(`Episode Description: ${episodeDescription}`);
     metadataLines.push(
@@ -341,6 +415,7 @@ async function extractWindowWithRetry(
     modelId: string,
     window: TranscriptWindow,
     segmentsById: Map<number, TranscriptionSegment>,
+    podcastTitle: string | undefined,
     episodeTitle: string | undefined,
     episodeDescription: string | undefined,
     maxAttempts: number
@@ -351,6 +426,7 @@ async function extractWindowWithRetry(
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         const { system, user } = buildPrompts(
             window,
+            podcastTitle,
             episodeTitle,
             episodeDescription,
             attempt > 1 ? lastError : undefined
@@ -475,6 +551,7 @@ export async function extractAdIntervals(
             modelId,
             window,
             segmentsById,
+            options.podcastTitle,
             options.episodeTitle,
             options.episodeDescription,
             maxAttemptsPerWindow
@@ -484,10 +561,12 @@ export async function extractAdIntervals(
         totalUsage.outputTokens += result.usage.outputTokens;
     }
 
-    const ad_intervals = normalizeAndMergeAdIntervals(
-        rawIntervals,
-        transcription.durationSeconds
-    );
+    const ad_intervals = normalizeAndMergeAdIntervals(rawIntervals, {
+        durationSeconds: transcription.durationSeconds,
+        minConfidence: options.minConfidence ?? "medium",
+        minDurationSeconds: options.minDurationSeconds ?? 8.0,
+        podcastTitle: options.podcastTitle,
+    });
 
     return {
         ad_intervals,

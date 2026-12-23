@@ -146,6 +146,8 @@ export interface SafeDownloadOptions {
     dnsLookup?: DnsLookupFn;
 }
 
+export const DEFAULT_MAX_REDIRECTS = 15;
+
 /**
  * Downloads a remote audio file to disk with manual redirect validation at every hop
  * (preventing open-redirect SSRF bypasses) and strict size/timeout limits.
@@ -155,7 +157,7 @@ export async function safeDownloadAudioToFile(
     destPath: string,
     options: SafeDownloadOptions = {}
 ): Promise<void> {
-    const maxRedirects = options.maxRedirects ?? 5;
+    const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
     const maxBytes = options.maxBytes ?? 500 * 1024 * 1024; // 500 MB
     const timeoutMs = options.timeoutMs ?? 300_000;
     const dnsLookup = options.dnsLookup ?? defaultDnsLookup;
@@ -225,7 +227,7 @@ export async function safeFetchText(
     url: string,
     options: SafeDownloadOptions & { headers?: Record<string, string> } = {}
 ): Promise<string> {
-    const maxRedirects = options.maxRedirects ?? 5;
+    const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
     const maxBytes = options.maxBytes ?? 5 * 1024 * 1024; // 5 MB
     const timeoutMs = options.timeoutMs ?? 10_000;
     const dnsLookup = options.dnsLookup ?? defaultDnsLookup;

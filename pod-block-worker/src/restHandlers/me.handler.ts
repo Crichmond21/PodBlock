@@ -8,6 +8,7 @@ import {
     ApiRequestContext,
     apiCallHandler,
     jsonResponse,
+    parseLimit,
 } from "../utils/restHandler";
 import { assertSafeExternalUrl } from "../utils/urlValidator";
 
@@ -41,12 +42,7 @@ export const ListMyPodcastsHandler: apiCallHandler = {
     method: "GET",
     handle: async (ctx: ApiRequestContext) => {
         try {
-            const limitParam = ctx.queryParams?.limit
-                ? Number(ctx.queryParams.limit)
-                : 50;
-            const limit = Number.isFinite(limitParam)
-                ? Math.max(1, Math.min(100, limitParam))
-                : 50;
+            const limit = parseLimit(ctx.queryParams?.limit, 50, 100);
 
             const result = await userPodcastsDb.query({
                 keyConditionExpression: "user_id = :uid",

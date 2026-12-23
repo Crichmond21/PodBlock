@@ -2,7 +2,7 @@ import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { z } from "zod";
-import { Episode } from "../types/episode";
+import { AdInterval, Episode } from "../types/episode";
 import { DynamoDBHandler } from "../utils/dynamoDBHandler";
 import { computeDeterministicEpisodeId } from "../utils/episodeId";
 import { consumeDailyProcessingQuota } from "../utils/rateLimiter";
@@ -10,6 +10,7 @@ import {
     ApiRequestContext,
     apiCallHandler,
     jsonResponse,
+    parseLimit,
 } from "../utils/restHandler";
 import { transactionStatus } from "../utils/transactionHandler";
 import { assertSafeExternalUrl } from "../utils/urlValidator";
@@ -33,6 +34,7 @@ const IN_PROGRESS_STATUSES = new Set<transactionStatus>([
 
 const ProcessEpisodeRequestSchema = z.object({
     podcast_id: z.string().min(1),
+    podcast_title: z.string().optional(),
     raw_guid: z.string().min(1),
     title: z.string().min(1),
     description: z.string().default(""),
@@ -75,6 +77,42 @@ export function toEpisodeSummary(episode: z.infer<typeof Episode>) {
     };
 }
 
+export function toEpisodeDetail(
+    episode: z.infer<typeof Episode>,
+    fallbackAdIntervals?: AdInterval[] | null
+) {
+    const adIntervals =
+        episode.ad_intervals ?? fallbackAdIntervals ?? null;
+    return {
+        ...toEpisodeSummary(episode),
+        ad_count: adIntervals ? adIntervals.length : null,
+        mp3_rss_link: episode.mp3_rss_link,
+        ad_intervals: adIntervals,
+        ad_extraction_model: episode.ad_extraction_model ?? null,
+        original_audio_available: Boolean(episode.path_to_s3),
+    };
+}
+
+async function loadAdIntervalsFromS3(
+    s3Key: string
+): Promise<AdInterval[] | null> {
+    try {
+        const res = await s3Client.send(
+            new GetObjectCommand({ Bucket: ASSETS_BUCKET, Key: s3Key })
+        );
+        const bodyText = await res.Body?.transformToString("utf-8");
+        if (!bodyText) return null;
+        const parsed = JSON.parse(bodyText);
+        if (Array.isArray(parsed)) return parsed;
+        if (parsed && Array.isArray(parsed.ad_intervals)) {
+            return parsed.ad_intervals;
+        }
+        return null;
+    } catch {
+        return null;
+    }
+}
+
 export const ListPodcastEpisodesHandler: apiCallHandler = {
     path: "/podcasts/{podcastId}/episodes",
     method: "GET",
@@ -86,12 +124,7 @@ export const ListPodcastEpisodesHandler: apiCallHandler = {
             }
 
             const statusFilter = ctx.queryParams?.status;
-            const limitParam = ctx.queryParams?.limit
-                ? Number(ctx.queryParams.limit)
-                : 50;
-            const limit = Number.isFinite(limitParam)
-                ? Math.max(1, Math.min(100, limitParam))
-                : 50;
+            const limit = parseLimit(ctx.queryParams?.limit, 50, 100);
 
             const result = await episodeDb.query({
                 indexName: "by-podcast-date",
@@ -134,7 +167,20 @@ export const GetEpisodeStatusHandler: apiCallHandler = {
                 return jsonResponse(404, { message: "Episode not found" });
             }
 
-            return jsonResponse(200, toEpisodeSummary(episode));
+            let fallbackIntervals: AdInterval[] | null = null;
+            if (
+                episode.ad_intervals === undefined &&
+                episode.ad_intervals_s3_path
+            ) {
+                fallbackIntervals = await loadAdIntervalsFromS3(
+                    episode.ad_intervals_s3_path
+                );
+            }
+
+            return jsonResponse(
+                200,
+                toEpisodeDetail(episode, fallbackIntervals)
+            );
         } catch (error) {
             console.error("Error getting episode status:", error);
             return jsonResponse(500, { message: "Internal Server Error" });
@@ -194,6 +240,7 @@ export const ProcessEpisodeHandler: apiCallHandler = {
                 episode_guid: episodeId,
                 raw_guid: data.raw_guid,
                 podcast_id: data.podcast_id,
+                ...(data.podcast_title ? { podcast_title: data.podcast_title } : {}),
                 title: data.title,
                 description: data.description,
                 date_published: data.date_published,
@@ -263,9 +310,46 @@ export const GetEpisodeAudioHandler: apiCallHandler = {
                 return jsonResponse(400, { message: "Missing episodeId path parameter" });
             }
 
+            const variantParam = ctx.queryParams?.variant?.trim() || "clean";
+            if (variantParam !== "clean" && variantParam !== "original") {
+                return jsonResponse(400, {
+                    message: "Invalid audio variant; expected clean or original",
+                });
+            }
+
             const episode = await episodeDb.read({ episode_guid: episodeId });
             if (!episode) {
                 return jsonResponse(404, { message: "Episode not found" });
+            }
+
+            const expiresIn = 14400; // 4 hours so paused/resumed Range requests don't expire mid-episode
+
+            if (variantParam === "original") {
+                if (episode.path_to_s3) {
+                    const url = await getSignedUrl(
+                        s3Client as any,
+                        new GetObjectCommand({
+                            Bucket: ASSETS_BUCKET,
+                            Key: `${episode.path_to_s3}/audio.mp3`,
+                        }),
+                        { expiresIn }
+                    );
+                    return jsonResponse(200, {
+                        url,
+                        expires_in: expiresIn,
+                        duration_seconds: null,
+                        ads_removed_seconds: null,
+                        variant: "original",
+                    });
+                }
+
+                return jsonResponse(200, {
+                    url: episode.mp3_rss_link,
+                    expires_in: 0,
+                    duration_seconds: null,
+                    ads_removed_seconds: null,
+                    variant: "original",
+                });
             }
 
             if (
@@ -278,7 +362,6 @@ export const GetEpisodeAudioHandler: apiCallHandler = {
                 });
             }
 
-            const expiresIn = 14400; // 4 hours so paused/resumed Range requests don't expire mid-episode
             const url = await getSignedUrl(
                 s3Client as any,
                 new GetObjectCommand({
@@ -293,6 +376,7 @@ export const GetEpisodeAudioHandler: apiCallHandler = {
                 expires_in: expiresIn,
                 duration_seconds: episode.clean_audio_duration_seconds ?? null,
                 ads_removed_seconds: episode.ads_removed_seconds ?? null,
+                variant: "clean",
             });
         } catch (error) {
             console.error("Error generating pre-signed audio URL:", error);

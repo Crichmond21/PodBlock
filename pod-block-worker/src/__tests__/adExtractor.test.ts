@@ -278,4 +278,105 @@ describe("adExtractor", () => {
         ).rejects.toThrow(/failed schema validation/);
         expect(mockClient.send).toHaveBeenCalledTimes(2);
     });
+
+    it("filters out low-confidence guesses, placeholder sponsors, and show-name self-mentions", async () => {
+        const mockClient = {
+            send: jest.fn().mockResolvedValue({
+                stopReason: "tool_use",
+                usage: { inputTokens: 400, outputTokens: 90 },
+                output: {
+                    message: {
+                        role: "assistant",
+                        content: [
+                            {
+                                toolUse: {
+                                    toolUseId: "tu-filter",
+                                    name: "record_ad_intervals",
+                                    input: {
+                                        ad_intervals: [
+                                            {
+                                                startSegmentId: 0,
+                                                endSegmentId: 0,
+                                                confidence: "medium",
+                                                adType: "sponsor_mention",
+                                                sponsor: "Words and Numbers",
+                                                reason: "Show name intro",
+                                            },
+                                            {
+                                                startSegmentId: 1,
+                                                endSegmentId: 1,
+                                                confidence: "low",
+                                                adType: "host_read",
+                                                sponsor: "Guess",
+                                                reason: "Low confidence guess",
+                                            },
+                                            {
+                                                startSegmentId: 2,
+                                                endSegmentId: 2,
+                                                confidence: "high",
+                                                adType: "host_read",
+                                                sponsor: "N/A",
+                                                reason: "Explicit commercial CTA",
+                                            },
+                                        ],
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                },
+            }),
+        };
+
+        const result = await extractAdIntervals(sampleTranscription, {
+            podcastTitle: "Words and Numbers",
+            episodeTitle: "Episode 537: Unionize This",
+            client: mockClient as any,
+        });
+
+        expect(result.ad_intervals).toEqual([
+            {
+                startSeconds: 40,
+                endSeconds: 80,
+                confidence: "high",
+                adType: "host_read",
+                sponsor: undefined,
+                reason: "Explicit commercial CTA",
+            },
+        ]);
+    });
+
+    it("drops tiny (<8s) stray ad hallucinations by default in extractAdIntervals", () => {
+        const shortTrans: NormalizedTranscription = {
+            durationSeconds: 100,
+            text: "Hello E55 swap",
+            segments: [
+                { id: 0, start: 0, end: 5, text: "Hello E55 swap" },
+                { id: 1, start: 10, end: 35, text: "Sponsored by Acme. Visit acme.com." },
+            ],
+        };
+        const merged = normalizeAndMergeAdIntervals(
+            [
+                {
+                    startSeconds: 0,
+                    endSeconds: 4.8,
+                    confidence: "high",
+                    adType: "host_read",
+                    sponsor: "Ethos",
+                    reason: "Stray snippet",
+                },
+                {
+                    startSeconds: 10,
+                    endSeconds: 35,
+                    confidence: "high",
+                    adType: "host_read",
+                    sponsor: "Acme",
+                    reason: "Real commercial read",
+                },
+            ],
+            { durationSeconds: shortTrans.durationSeconds, minDurationSeconds: 8.0 }
+        );
+        expect(merged).toHaveLength(1);
+        expect(merged[0].sponsor).toBe("Acme");
+    });
 });

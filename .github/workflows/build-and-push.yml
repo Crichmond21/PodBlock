@@ -48,5 +48,4 @@ jobs:
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "**Services:**" >> $GITHUB_STEP_SUMMARY
           echo "- pod-block-consumer" >> $GITHUB_STEP_SUMMARY
-          echo "- pod-block-producer" >> $GITHUB_STEP_SUMMARY
-          echo "- pod-block-podcast-data" >> $GITHUB_STEP_SUMMARY
+          echo "- pod-block-podcast-data (api_service)" >> $GITHUB_STEP_SUMMARY

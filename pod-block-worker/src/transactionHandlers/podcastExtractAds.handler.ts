@@ -83,6 +83,7 @@ export const extractEpisodeAds = async (
         );
 
         const extractionResult = await extractAdIntervals(transcription, {
+            podcastTitle: episode?.podcast_title,
             episodeTitle: episode?.title,
             episodeDescription: episode?.description,
         });

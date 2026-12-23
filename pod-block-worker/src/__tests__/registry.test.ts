@@ -41,4 +41,23 @@ describe("registry RSS parser", () => {
             duration_seconds: 3723,
         });
     });
+
+    it("preserves full descriptions longer than 500 characters", () => {
+        const longText = "Show note segment. ".repeat(60).trim();
+        expect(longText.length).toBeGreaterThan(500);
+        const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>Show</title>
+    <item>
+      <title>Ep Long</title>
+      <guid>long-guid</guid>
+      <description>${longText}</description>
+      <enclosure url="https://cdn.example.com/long.mp3" type="audio/mpeg" />
+    </item>
+  </channel>
+</rss>`;
+        const feed = parseRssFeedXml(xml, "https://example.com/feed.xml", 10);
+        expect(feed.episodes[0].description).toBe(longText);
+    });
 });

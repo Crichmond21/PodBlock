@@ -8,7 +8,6 @@ AWS_REGION=${AWS_REGION:-us-east-1}
 AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 
 REPOS=(
-  "pod-block-producer"
   "pod-block-podcast-data"
   "pod-block-consumer"
 )
