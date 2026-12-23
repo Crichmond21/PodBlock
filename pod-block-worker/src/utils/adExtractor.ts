@@ -476,13 +476,15 @@ function buildPrompts(
         "Precision matters more than recall: false positives delete genuine episode conversation. Many podcast episodes contain ZERO ads—returning an empty `ad_intervals` array is normal and expected when no ads appear.",
         "Each line begins with `#id [timestamp]: text`.",
         "ONLY mark segments that are paid sponsorships, dynamically inserted commercials, host-read ad breaks, or explicit promo reads containing a real advertiser CTA (such as a spoken website URL/domain, promo/discount code, phone number, free quote/trial/inspection offer, giveaway/Patreon link, 'sponsored by' / 'brought to you by' phrasing, or an abrupt external broadcast commercial).",
-        "If an interval has NO explicit advertiser CTA or sponsorship phrasing, omit it. Every `host_read`, `promo`, or `sponsor_mention` MUST identify the real advertiser in `sponsor`.",
+        "Dynamic/broadcast pre-roll or mid-roll ads (such as brand jingles like Coca-Cola, Hilton, PayPal, or national PSAs like FeedingAmerica.org) often appear BEFORE the hosts speak at [00:00] or interrupt conversation without host lead-in phrasing or promo codes; mark them with `adType=\"dynamic_insertion\"` and identify the brand/campaign in `sponsor`.",
+        "If an interval has NO explicit advertiser CTA, broadcast commercial pitch, or sponsorship phrasing, omit it. Every `host_read`, `promo`, or `sponsor_mention` MUST identify the real advertiser in `sponsor`.",
         "Strict exclusions — NEVER mark any of the following as ads:",
         "- The podcast's own show name, title, host introductions, or episode sign-offs (e.g. 'This is [Show Name]', 'Thanks for listening', 'See you next week').",
         "- Inside jokes, sarcastic/parody 'brought to you by' shoutouts to hosts/friends/crew, humorous fake business ideas, or passing jokes without a real commercial offer.",
+        "- Hosts giving their own contact email to ask listeners to lend them a vehicle/item to review, or casual episode discussion bridging between distant mentions (never merge two distant mentions across unrelated conversation into one interval).",
         "- Normal conversation, reviews, opinions, or buying/selling/pricing advice about cars, gear, books, industries, policies, or topics related to the show—never treat hosts discussing what a vehicle or item costs or recommending a product in conversation as a paid ad.",
         "- Speculative or 'implied' CTAs from non-commercial discussion or jokes about future guests.",
-        "Use Show Name, Episode Title, and Episode Description as grounding context: match transcript `[timestamp]` markers against timestamped chapters in Episode Description—segments inside non-sponsor show chapters (such as `55:40 Job Security...` or guest discussion chapters like `01:00:29 Rich Rebuilds`) are episode content (NOT ads). Conversely, explicit sponsors listed in the description confirm real sponsor reads ONLY when that sponsor/offer is actually spoken in those transcript segments (never infer or hallucinate a sponsor from metadata alone).",
+        "Use Show Name, Episode Title, and Episode Description as grounding context: match transcript `[timestamp]` markers against timestamped non-sponsor chapters in Episode Description—EXCEPT note that RSS `CHAPTERS:` timestamps (such as `00:00:00`) do NOT account for dynamically inserted pre-roll or mid-roll ads, so NEVER skip a spoken `[00:00]` commercial because a static chapter starts at `00:00:00`. Conversely, explicit sponsors listed in the description confirm real sponsor reads ONLY when that sponsor/offer is actually spoken in those transcript segments (never infer or hallucinate a sponsor from metadata alone).",
         "Do NOT emit low-confidence guesses—if you are not confident a segment is a real commercial ad or sponsor read, omit it.",
         "Always check the 1–5 segments right before an ad pitch and set `startSegmentId` to the exact opening break lead-in sentence (e.g. 'Folks taking a break...', 'Support is coming in from...', 'Guys, support of the show...', 'Brought to you by...', 'Sponsored by...'), even if the sponsor pitch continues conversationally. For pre-roll ads or commercials that open with teaser stories or rhetorical questions before revealing the brand (e.g. 'Is this the coldest cold plunge...? ... Or is this Hilton?' right before 'Discover Hilton...'), set `startSegmentId` all the way back to the opening hook line (#0 if the file begins straight into a commercial before the hosts' show welcome). Similarly stop `endSegmentId` cleanly at the closing CTA/disclaimer without leaking into subsequent episode conversation.",
         `You MUST respond by calling the ${TOOL_NAME} tool conforming strictly to its JSON schema (or returning strictly valid JSON if tool invocation is disabled).`,
@@ -593,26 +595,25 @@ function snapStartSegmentToLeadIn(
     return bestSeg;
 }
 
-async function extractWindowWithRetry(
+async function invokeAdExtractionPromptLoop(
     client: Pick<BedrockRuntimeClient, "send">,
     modelId: string,
-    window: TranscriptWindow,
+    bounds: { startSegmentId: number; endSegmentId: number },
     segmentsById: Map<number, TranscriptionSegment>,
-    podcastTitle: string | undefined,
-    episodeTitle: string | undefined,
-    episodeDescription: string | undefined,
-    maxAttempts: number
+    maxTokens: number,
+    maxAttempts: number,
+    failureContext: string,
+    buildPromptFn: (
+        repairError: string | undefined,
+        jsonOnlyFallback: boolean
+    ) => { system: string; user: string }
 ): Promise<{ intervals: AdInterval[]; usage: AdExtractionUsage }> {
     let lastError = "";
     let useToolChoice = true;
     const totalUsage: AdExtractionUsage = { inputTokens: 0, outputTokens: 0 };
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        const { system, user } = buildPrompts(
-            window,
-            podcastTitle,
-            episodeTitle,
-            episodeDescription,
+        const { system, user } = buildPromptFn(
             attempt > 1 ? lastError : undefined,
             !useToolChoice
         );
@@ -623,7 +624,7 @@ async function extractWindowWithRetry(
             messages: [{ role: "user", content: [{ text: user }] }],
             inferenceConfig: {
                 temperature: 0,
-                maxTokens: 4096,
+                maxTokens,
             },
             ...(useToolChoice
                 ? {
@@ -633,8 +634,10 @@ async function extractWindowWithRetry(
                                   toolSpec: {
                                       name: TOOL_NAME,
                                       description:
-                                          "Records all detected advertisement intervals using exact segment IDs.",
-                                      inputSchema: { json: AD_INTERVALS_JSON_SCHEMA as any },
+                                          "Records detected advertisement intervals using exact segment IDs.",
+                                      inputSchema: {
+                                          json: AD_INTERVALS_JSON_SCHEMA as any,
+                                      },
                                   },
                               },
                           ],
@@ -649,10 +652,10 @@ async function extractWindowWithRetry(
             response = await client.send(command);
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            const isToolSeqError =
+            if (
                 msg.includes("ToolUse") ||
-                (err instanceof Error && err.name === "ModelErrorException");
-            if (isToolSeqError) {
+                (err instanceof Error && err.name === "ModelErrorException")
+            ) {
                 useToolChoice = false;
             }
             lastError = msg;
@@ -681,10 +684,10 @@ async function extractWindowWithRetry(
 
         for (const item of parsed.data.ad_intervals) {
             if (
-                item.startSegmentId < window.startSegmentId ||
-                item.endSegmentId > window.endSegmentId
+                item.startSegmentId < bounds.startSegmentId ||
+                item.endSegmentId > bounds.endSegmentId
             ) {
-                rangeError = `Segment range #${item.startSegmentId}..#${item.endSegmentId} is outside window bounds [#${window.startSegmentId}..#${window.endSegmentId}].`;
+                rangeError = `Segment range #${item.startSegmentId}..#${item.endSegmentId} is outside window bounds [#${bounds.startSegmentId}..#${bounds.endSegmentId}].`;
                 break;
             }
 
@@ -697,7 +700,7 @@ async function extractWindowWithRetry(
             const startSeg = snapStartSegmentToLeadIn(
                 segmentsById,
                 item.startSegmentId,
-                window.startSegmentId
+                bounds.startSegmentId
             );
 
             resolved.push({
@@ -722,7 +725,40 @@ async function extractWindowWithRetry(
     }
 
     throw new Error(
-        `Ad extraction failed schema validation for window ${window.windowIndex} after ${maxAttempts} attempts: ${lastError}`
+        `${failureContext} after ${maxAttempts} attempts: ${lastError}`
+    );
+}
+
+async function extractWindowWithRetry(
+    client: Pick<BedrockRuntimeClient, "send">,
+    modelId: string,
+    window: TranscriptWindow,
+    segmentsById: Map<number, TranscriptionSegment>,
+    podcastTitle: string | undefined,
+    episodeTitle: string | undefined,
+    episodeDescription: string | undefined,
+    maxAttempts: number
+): Promise<{ intervals: AdInterval[]; usage: AdExtractionUsage }> {
+    return invokeAdExtractionPromptLoop(
+        client,
+        modelId,
+        {
+            startSegmentId: window.startSegmentId,
+            endSegmentId: window.endSegmentId,
+        },
+        segmentsById,
+        4096,
+        maxAttempts,
+        `Ad extraction failed schema validation for window ${window.windowIndex}`,
+        (repairError, jsonOnlyFallback) =>
+            buildPrompts(
+                window,
+                podcastTitle,
+                episodeTitle,
+                episodeDescription,
+                repairError,
+                jsonOnlyFallback
+            )
     );
 }
 
@@ -759,9 +795,10 @@ function buildIntervalRefinementPrompt(
         "Rules for returning the refined `ad_intervals` array (containing this advertisement cleanly):",
         "1. Walk BACKWARD line by line before the confirmed sponsor pitch to find the EXACT FIRST sentence where the host finishes the prior topic (or prior ad) and pivots into this ad's opening hook, story, or transition. ALWAYS include the entire opening story/hook even though the brand is not named in those lines.",
         "2. Walk FORWARD to the exact closing sentence of this ad (URL, promo code, 'terms and conditions apply', 'thanks for supporting...') right BEFORE episode content or another separate topic begins.",
-        "3. NEVER drop this confirmed advertisement. Only exclude lines that clearly belong to normal prior show discussion or a completely different topic afterward.",
+        "3. Keep genuine advertisements and do NOT drop real sponsor pitches. HOWEVER, return an EMPTY `ad_intervals` array if this zoomed window is clearly a FALSE POSITIVE (such as hosts giving an email like 'Sean at carsandbids.com' asking to borrow a viewer's car for a review, brief passing Q&A remarks without a sponsor pitch, or if the named sponsor isn't pitched in these lines at all).",
         "4. If the confirmed item is ONLY a brief sponsor intro shoutout right before host Q&A or show conversation (e.g. 'The questions are brought to you by Sean at carsandbids.com'), STOP `endSegmentId` immediately after that sponsor shoutout and exclude the conversation/questions that follow.",
         "5. IMPORTANT — Do NOT swallow prior episode conversation right before the ad! Banter about cars, reviews, travel, flights, restaurants, or jokes (even right before an abrupt pivot sentence) belongs to the episode, NOT the ad. Start `startSegmentId` precisely at the first transition or hook sentence of the ad itself (e.g., 'Everybody's got that one person they can never shop for...', 'Guys, support of the show is coming in...', 'If you're listing a car on...').",
+        "6. If the Pass-1 range accidentally spans across unrelated episode discussion or an editorial shoutout (such as hosts giving an email to borrow a listener's car for a review) alongside a separate sponsor read, return ONLY the genuine advertisement interval(s) and exclude the unrelated conversation or editorial shoutout.",
         `Respond strictly via the ${TOOL_NAME} tool (or valid JSON if tool invocation is disabled).`,
     ].join("\n");
 
@@ -819,126 +856,172 @@ async function refineSingleIntervalBoundaries(
             .join("\n"),
     };
 
-    let lastError = "";
-    let useToolChoice = true;
-    const totalUsage: AdExtractionUsage = { inputTokens: 0, outputTokens: 0 };
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        const { system, user } = buildIntervalRefinementPrompt(
-            podWindow,
-            interval,
-            podcastTitle,
-            episodeTitle,
-            attempt > 1 ? lastError : undefined,
-            !useToolChoice
+    try {
+        const result = await invokeAdExtractionPromptLoop(
+            client,
+            modelId,
+            {
+                startSegmentId: podWindow.startSegmentId,
+                endSegmentId: podWindow.endSegmentId,
+            },
+            segmentsById,
+            2048,
+            maxAttempts,
+            "Boundary refinement failed",
+            (repairError, jsonOnlyFallback) =>
+                buildIntervalRefinementPrompt(
+                    podWindow,
+                    interval,
+                    podcastTitle,
+                    episodeTitle,
+                    repairError,
+                    jsonOnlyFallback
+                )
         );
 
-        const command = new ConverseCommand({
-            modelId,
-            system: [{ text: system }],
-            messages: [{ role: "user", content: [{ text: user }] }],
-            inferenceConfig: { temperature: 0, maxTokens: 2048 },
-            ...(useToolChoice
-                ? {
-                      toolConfig: {
-                          tools: [
-                              {
-                                  toolSpec: {
-                                      name: TOOL_NAME,
-                                      description:
-                                          "Records refined advertisement boundaries using exact segment IDs.",
-                                      inputSchema: { json: AD_INTERVALS_JSON_SCHEMA as any },
-                                  },
-                              },
-                          ],
-                          toolChoice: { tool: { name: TOOL_NAME } },
-                      },
-                  }
-                : {}),
-        });
+        // Allow Pass 2 to discard obvious false positives (e.g. hallucinated sponsor not present in
+        // the text, or sub-15s Q&A passing remarks Pass 2 explicitly rejected as non-ads).
+        if (result.intervals.length === 0) {
+            const rawText = windowSegments
+                .filter(
+                    (s) =>
+                        s.end > interval.startSeconds &&
+                        s.start < interval.endSeconds
+                )
+                .map((s) => s.text)
+                .join(" ")
+                .toLowerCase();
+            const normalizedText = rawText.replace(/[^a-z0-9]/g, "");
+            const sponsorTokens = (interval.sponsor ?? "")
+                .toLowerCase()
+                .split(/[\s,/&]+/)
+                .map((t) => t.replace(/[^a-z0-9]/g, ""))
+                .filter((t) => t.length >= 4);
+            const sponsorMatchedInText =
+                sponsorTokens.length > 0 &&
+                sponsorTokens.some((tok) => normalizedText.includes(tok));
+            const duration = interval.endSeconds - interval.startSeconds;
 
-        let response: ConverseCommandOutput;
-        try {
-            response = await client.send(command);
-        } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (
-                msg.includes("ToolUse") ||
-                (err instanceof Error && err.name === "ModelErrorException")
-            ) {
-                useToolChoice = false;
+            if (!sponsorMatchedInText || duration < 15) {
+                return { intervals: [], usage: result.usage };
             }
-            lastError = msg;
-            continue;
+            return { intervals: [interval], usage: result.usage };
         }
 
-        totalUsage.inputTokens += response.usage?.inputTokens ?? 0;
-        totalUsage.outputTokens += response.usage?.outputTokens ?? 0;
-
-        const rawPayload = extractRawPayloadFromConverse(response);
-        if (rawPayload === undefined) {
-            lastError = "No tool payload or JSON returned during boundary refinement.";
-            continue;
-        }
-
-        const parsed = ModelAdExtractionResultSchema.safeParse(rawPayload);
-        if (!parsed.success) {
-            lastError = parsed.error.issues
-                .map((i) => `${i.path.join(".") || "root"}: ${i.message}`)
-                .join("; ");
-            continue;
-        }
-
-        const resolved: AdInterval[] = [];
-        let rangeError: string | null = null;
-        for (const item of parsed.data.ad_intervals) {
-            if (
-                item.startSegmentId < podWindow.startSegmentId ||
-                item.endSegmentId > podWindow.endSegmentId
-            ) {
-                rangeError = `Segment #${item.startSegmentId}..#${item.endSegmentId} outside [#${podWindow.startSegmentId}..#${podWindow.endSegmentId}].`;
-                break;
-            }
-            const rawStart = segmentsById.get(item.startSegmentId);
-            const endSeg = segmentsById.get(item.endSegmentId);
-            if (!rawStart || !endSeg) {
-                rangeError = "Missing segment ID in refinement output.";
-                break;
-            }
-            const startSeg = snapStartSegmentToLeadIn(
-                segmentsById,
-                item.startSegmentId,
-                podWindow.startSegmentId
-            );
-            resolved.push({
-                startSeconds: startSeg.start,
-                endSeconds: endSeg.end,
-                confidence: item.confidence,
-                adType: item.adType,
-                sponsor: item.sponsor,
-                reason: item.reason,
-            });
-        }
-
-        if (rangeError) {
-            lastError = rangeError;
-            continue;
-        }
-
-        // Guarantee Pass 2 never drops the confirmed Pass-1 ad interval
-        const overlapsOriginal = resolved.some(
+        const overlapsOriginal = result.intervals.some(
             (r) =>
                 r.endSeconds > interval.startSeconds &&
                 r.startSeconds < interval.endSeconds
         );
         if (!overlapsOriginal) {
-            return { intervals: [interval, ...resolved], usage: totalUsage };
+            return {
+                intervals: [interval, ...result.intervals],
+                usage: result.usage,
+            };
         }
 
-        return { intervals: resolved, usage: totalUsage };
+        return result;
+    } catch {
+        return { intervals: [interval], usage: { inputTokens: 0, outputTokens: 0 } };
+    }
+}
+
+function buildOpeningPreRollPrompt(
+    openingWindow: TranscriptWindow,
+    podcastTitle?: string,
+    episodeTitle?: string,
+    repairError?: string,
+    jsonOnlyFallback: boolean = false
+): { system: string; user: string } {
+    const system = [
+        "You are checking ONLY the opening ~2 minutes of a podcast audio file for dynamically inserted pre-roll commercials or third-party broadcast spots.",
+        "Podcasters using dynamic ad insertion (DAI) often have 15–90 seconds of unrelated external brand commercials, jingles, or PSAs (e.g. Coca-Cola, Hilton, PayPal, FeedingAmerica.org, insurance/auto spots, podcast network promos) spliced at [00:00] BEFORE the hosts start the episode.",
+        "Mark ALL pre-roll commercial advertisements, broadcast PSAs, or explicit third-party sponsor spots starting at [00:00] before the hosts begin talking (`adType=\"dynamic_insertion\"` for external broadcast commercials, brand jingles like 'Enjoy Coca-Cola!', or PSAs even if NO website URL or promo code is spoken; `host_read` if a host reads a paid third-party sponsor spot right at the start).",
+        "STRICT EXCLUSIONS — Return an EMPTY `ad_intervals` array if the file begins directly with:",
+        "- Hosts introducing the podcast, themselves, guests, or today's episode topic (e.g. 'This is [Show Name]', 'Welcome to...', 'Welcome back...', 'I'm Matt', casual opening banter).",
+        "- A preview clip or normal episode conversation without a third-party advertiser.",
+        "Always start at `#0` if the very first line is part of an opening commercial, and stop `endSegmentId` immediately BEFORE the hosts begin the episode topic/greeting.",
+        `Respond strictly via the ${TOOL_NAME} tool (or valid JSON if tool invocation is disabled).`,
+    ].join("\n");
+
+    const lines = [
+        podcastTitle ? `Show Name: ${podcastTitle}` : null,
+        episodeTitle ? `Episode Title: ${episodeTitle}` : null,
+        `Opening Transcript (segments #${openingWindow.startSegmentId}..#${openingWindow.endSegmentId}):`,
+        "",
+        openingWindow.text,
+    ].filter((v): v is string => v !== null);
+
+    if (repairError) {
+        lines.push(
+            "",
+            jsonOnlyFallback
+                ? `Respond ONLY with raw JSON { "ad_intervals": [...] }. Previous error: ${repairError}`
+                : `Previous output failed validation (${repairError}). Fix and call ${TOOL_NAME} again.`
+        );
     }
 
-    return { intervals: [interval], usage: totalUsage };
+    return { system, user: lines.join("\n") };
+}
+
+/**
+ * Runs a focused Pass-2 pre-roll scan on the first ~2 minutes when Pass 1 missed
+ * any early ad, catching external DAI jingles/PSAs masked by static 00:00 RSS chapters.
+ */
+async function detectOpeningDynamicPreRoll(
+    client: Pick<BedrockRuntimeClient, "send">,
+    modelId: string,
+    orderedSegments: TranscriptionSegment[],
+    segmentsById: Map<number, TranscriptionSegment>,
+    podcastTitle: string | undefined,
+    episodeTitle: string | undefined,
+    maxAttempts: number
+): Promise<{ intervals: AdInterval[]; usage: AdExtractionUsage }> {
+    const openingSegments = orderedSegments
+        .filter((s) => s.start < 150)
+        .slice(0, 50);
+    if (openingSegments.length === 0) {
+        return { intervals: [], usage: { inputTokens: 0, outputTokens: 0 } };
+    }
+
+    const openingWindow: TranscriptWindow = {
+        windowIndex: 0,
+        startSegmentId: openingSegments[0].id,
+        endSegmentId: openingSegments[openingSegments.length - 1].id,
+        startSeconds: openingSegments[0].start,
+        endSeconds: openingSegments[openingSegments.length - 1].end,
+        text: openingSegments
+            .map(
+                (seg) =>
+                    `#${seg.id} [${formatSegmentTimestamp(seg.start)}]: ${seg.text.trim()}`
+            )
+            .join("\n"),
+    };
+
+    try {
+        return await invokeAdExtractionPromptLoop(
+            client,
+            modelId,
+            {
+                startSegmentId: openingWindow.startSegmentId,
+                endSegmentId: openingWindow.endSegmentId,
+            },
+            segmentsById,
+            1024,
+            maxAttempts,
+            "Opening pre-roll detection failed",
+            (repairError, jsonOnlyFallback) =>
+                buildOpeningPreRollPrompt(
+                    openingWindow,
+                    podcastTitle,
+                    episodeTitle,
+                    repairError,
+                    jsonOnlyFallback
+                )
+        );
+    } catch {
+        return { intervals: [], usage: { inputTokens: 0, outputTokens: 0 } };
+    }
 }
 
 /**
@@ -998,9 +1081,33 @@ export async function extractAdIntervals(
     );
 
     let finalRaw = filteredPass1;
-    if (refineBoundaries && filteredPass1.length > 0) {
+    if (refineBoundaries) {
         const refinedList: AdInterval[] = [];
+        if (
+            !filteredPass1.some((i) => i.startSeconds <= 5) &&
+            orderedSegments.length > 0 &&
+            orderedSegments[0].start < 45
+        ) {
+            const preRoll = await detectOpeningDynamicPreRoll(
+                client,
+                modelId,
+                orderedSegments,
+                segmentsById,
+                options.podcastTitle,
+                options.episodeTitle,
+                maxAttemptsPerWindow
+            );
+            refinedList.push(...preRoll.intervals);
+            totalUsage.inputTokens += preRoll.usage.inputTokens;
+            totalUsage.outputTokens += preRoll.usage.outputTokens;
+        }
         for (const interval of filteredPass1) {
+            // Dynamic-insertion commercials don't have a host-read story lead-in; Pass-2 story
+            // walking tends to pull adjacent show banter in or mislabel them as host_read.
+            if (interval.adType === "dynamic_insertion") {
+                refinedList.push(interval);
+                continue;
+            }
             const refined = await refineSingleIntervalBoundaries(
                 client,
                 modelId,

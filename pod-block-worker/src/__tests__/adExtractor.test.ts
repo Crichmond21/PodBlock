@@ -726,4 +726,121 @@ describe("adExtractor", () => {
             },
         ]);
     });
+
+    it("detects missed 0:00 DAI commercials via zoomed opening pre-roll scan", async () => {
+        const daiTrans: NormalizedTranscription = {
+            durationSeconds: 300,
+            text: "Finish your essay a day early, enjoy Coca-Cola! Welcome to the car news today.",
+            segments: [
+                { id: 0, start: 0, end: 15, text: "Finish your essay a day early." },
+                { id: 1, start: 15, end: 27, text: "Enjoy Coca-Cola!" },
+                { id: 2, start: 30, end: 90, text: "Welcome to the car news today." },
+            ],
+        };
+        const mockClient = {
+            send: jest
+                .fn()
+                .mockResolvedValueOnce({
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 300, outputTokens: 20 },
+                    output: {
+                        message: { role: "assistant", content: [{ toolUse: { toolUseId: "p1", name: "record_ad_intervals", input: { ad_intervals: [] } } }] },
+                    },
+                })
+                .mockResolvedValueOnce({
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 120, outputTokens: 35 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "preroll",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 0,
+                                                    endSegmentId: 1,
+                                                    confidence: "high",
+                                                    adType: "dynamic_insertion",
+                                                    sponsor: "Coca-Cola",
+                                                    reason: "External Coca-Cola pre-roll jingle",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                }),
+        };
+
+        const result = await extractAdIntervals(daiTrans, {
+            episodeDescription: "CHAPTERS: 00:00:00 Show Intro",
+            client: mockClient as any,
+        });
+        expect(mockClient.send).toHaveBeenCalledTimes(2);
+        expect(result.ad_intervals).toEqual([
+            {
+                startSeconds: 0,
+                endSeconds: 27,
+                confidence: "high",
+                adType: "dynamic_insertion",
+                sponsor: "Coca-Cola",
+                reason: "External Coca-Cola pre-roll jingle",
+            },
+        ]);
+    });
+
+    it("preserves Pass-1 dynamic_insertion intervals without Pass-2 host refinement", async () => {
+        const dynTrans: NormalizedTranscription = {
+            durationSeconds: 300,
+            text: "Enjoy Coca-Cola! Welcome to the show.",
+            segments: [
+                { id: 0, start: 0, end: 27, text: "Enjoy Coca-Cola!" },
+                { id: 1, start: 30, end: 90, text: "Welcome to the show." },
+            ],
+        };
+        const mockClient = {
+            send: jest.fn().mockResolvedValueOnce({
+                stopReason: "tool_use",
+                usage: { inputTokens: 200, outputTokens: 30 },
+                output: {
+                    message: {
+                        role: "assistant",
+                        content: [
+                            {
+                                toolUse: {
+                                    toolUseId: "p1-dyn",
+                                    name: "record_ad_intervals",
+                                    input: {
+                                        ad_intervals: [
+                                            {
+                                                startSegmentId: 0,
+                                                endSegmentId: 0,
+                                                confidence: "high",
+                                                adType: "dynamic_insertion",
+                                                sponsor: "Coca-Cola",
+                                                reason: "Coca-Cola pre-roll DAI",
+                                            },
+                                        ],
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                },
+            }),
+        };
+
+        const result = await extractAdIntervals(dynTrans, {
+            client: mockClient as any,
+        });
+        expect(mockClient.send).toHaveBeenCalledTimes(1);
+        expect(result.ad_intervals[0].adType).toBe("dynamic_insertion");
+        expect(result.ad_intervals[0].startSeconds).toBe(0);
+    });
 });
