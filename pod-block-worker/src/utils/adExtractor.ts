@@ -44,6 +44,7 @@ export interface ExtractAdIntervalsOptions {
     maxWindowChars?: number;
     overlapSegments?: number;
     maxAttemptsPerWindow?: number;
+    preRollSnapSeconds?: number;
     client?: Pick<BedrockRuntimeClient, "send">;
 }
 
@@ -307,6 +308,7 @@ export interface NormalizeAdIntervalsOptions {
     minConfidence?: AdInterval["confidence"];
     podcastTitle?: string;
     requireSponsorForNonDynamic?: boolean;
+    preRollSnapSeconds?: number;
 }
 
 /**
@@ -413,6 +415,16 @@ export function normalizeAndMergeAdIntervals(
         }
     }
 
+    const preRollSnapSeconds = opts.preRollSnapSeconds ?? 0;
+    if (
+        preRollSnapSeconds > 0 &&
+        merged.length > 0 &&
+        merged[0].startSeconds > 0 &&
+        merged[0].startSeconds <= preRollSnapSeconds
+    ) {
+        merged[0].startSeconds = 0;
+    }
+
     return merged;
 }
 
@@ -437,7 +449,7 @@ function buildPrompts(
         "- Speculative or 'implied' CTAs from non-commercial discussion or jokes about future guests.",
         "Use Show Name, Episode Title, and Episode Description as grounding context: match transcript `[timestamp]` markers against timestamped chapters in Episode Description—segments inside non-sponsor show chapters (such as `55:40 Job Security...` or guest discussion chapters like `01:00:29 Rich Rebuilds`) are episode content (NOT ads). Conversely, explicit sponsors listed in the description confirm real sponsor reads ONLY when that sponsor/offer is actually spoken in those transcript segments (never infer or hallucinate a sponsor from metadata alone).",
         "Do NOT emit low-confidence guesses—if you are not confident a segment is a real commercial ad or sponsor read, omit it.",
-        "Always check the 1–5 segments right before an ad pitch and set `startSegmentId` to the exact opening break lead-in sentence (e.g. 'Folks taking a break...', 'Support is coming in from...', 'Guys, support of the show...', 'Brought to you by...', 'Sponsored by...'), even if the sponsor pitch continues conversationally. Similarly stop `endSegmentId` cleanly at the closing CTA/disclaimer without leaking into subsequent episode conversation.",
+        "Always check the 1–5 segments right before an ad pitch and set `startSegmentId` to the exact opening break lead-in sentence (e.g. 'Folks taking a break...', 'Support is coming in from...', 'Guys, support of the show...', 'Brought to you by...', 'Sponsored by...'), even if the sponsor pitch continues conversationally. For pre-roll ads or commercials that open with teaser stories or rhetorical questions before revealing the brand (e.g. 'Is this the coldest cold plunge...? ... Or is this Hilton?' right before 'Discover Hilton...'), set `startSegmentId` all the way back to the opening hook line (#0 if the file begins straight into a commercial before the hosts' show welcome). Similarly stop `endSegmentId` cleanly at the closing CTA/disclaimer without leaking into subsequent episode conversation.",
         `You MUST respond by calling the ${TOOL_NAME} tool conforming strictly to its JSON schema (or returning strictly valid JSON if tool invocation is disabled).`,
     ].join("\n");
 
@@ -751,6 +763,7 @@ export async function extractAdIntervals(
         minDurationSeconds: options.minDurationSeconds ?? 10.0,
         podcastTitle: options.podcastTitle,
         requireSponsorForNonDynamic: true,
+        preRollSnapSeconds: options.preRollSnapSeconds ?? 25,
     });
 
     return {

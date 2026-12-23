@@ -124,6 +124,7 @@ describe("adExtractor", () => {
 
         const result = await extractAdIntervals(sampleTranscription, {
             modelId: "google.gemma-3-27b-it",
+            preRollSnapSeconds: 0,
             client: mockClient as any,
         });
 
@@ -247,6 +248,7 @@ describe("adExtractor", () => {
 
         const result = await extractAdIntervals(sampleTranscription, {
             modelId: "google.gemma-3-27b-it",
+            preRollSnapSeconds: 0,
             client: mockClient as any,
         });
 
@@ -462,7 +464,10 @@ describe("adExtractor", () => {
             }),
         };
 
-        const result = await extractAdIntervals(trans, { client: mockClient as any });
+        const result = await extractAdIntervals(trans, {
+            preRollSnapSeconds: 0,
+            client: mockClient as any,
+        });
         expect(result.ad_intervals).toHaveLength(1);
         // Should snap back to segment #1 ("Folks taking a" after "Every bit here and there.") > 10s
         expect(result.ad_intervals[0].startSeconds).toBeGreaterThan(12);
@@ -566,5 +571,59 @@ describe("adExtractor", () => {
         const result = await extractAdIntervals(carChat, { client: mockClient as any });
         expect(result.ad_intervals).toHaveLength(1);
         expect(result.ad_intervals[0].sponsor).toBe("Ethos");
+    });
+
+    it("snaps early pre-roll ads within 25s back to 0s consistently", async () => {
+        const preRollTrans: NormalizedTranscription = {
+            durationSeconds: 300,
+            text: "What up everybody? It is the show. Brought to you by Off The Record. Visit offtherecord.com/tst for 10% off.",
+            segments: [
+                { id: 0, start: 0, end: 17.92, text: "What up everybody? It is the show." },
+                {
+                    id: 1,
+                    start: 17.92,
+                    end: 68.17,
+                    text: "Brought to you by Off The Record. Visit offtherecord.com/tst for 10% off.",
+                },
+                { id: 2, start: 68.17, end: 300, text: "All right folks, on this episode..." },
+            ],
+        };
+        const mockClient = {
+            send: jest.fn().mockResolvedValue({
+                stopReason: "tool_use",
+                usage: { inputTokens: 150, outputTokens: 40 },
+                output: {
+                    message: {
+                        role: "assistant",
+                        content: [
+                            {
+                                toolUse: {
+                                    toolUseId: "tu-preroll",
+                                    name: "record_ad_intervals",
+                                    input: {
+                                        ad_intervals: [
+                                            {
+                                                startSegmentId: 1,
+                                                endSegmentId: 2, // note: split will put ad at #1..#2
+                                                confidence: "high",
+                                                adType: "host_read",
+                                                sponsor: "Off The Record",
+                                                reason: "Pre-roll ad",
+                                            },
+                                        ],
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                },
+            }),
+        };
+
+        const result = await extractAdIntervals(preRollTrans, {
+            client: mockClient as any,
+        });
+        expect(result.ad_intervals).toHaveLength(1);
+        expect(result.ad_intervals[0].startSeconds).toBe(0);
     });
 });
