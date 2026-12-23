@@ -9,7 +9,8 @@ provider:
       allowedOrigins:
         - http://localhost:5173
         - http://localhost:3000
-        - ${env:CORS_ALLOWED_ORIGIN, 'http://localhost:5173'}
+        - https://dojz53ih2wr41.cloudfront.net
+        - ${env:CORS_ALLOWED_ORIGIN, 'https://dojz53ih2wr41.cloudfront.net'}
       allowedHeaders:
         - Authorization
         - Content-Type
