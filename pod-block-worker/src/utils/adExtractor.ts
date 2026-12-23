@@ -146,25 +146,89 @@ function formatSegmentTimestamp(seconds: number): string {
     return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
+function splitSegmentBySentences(seg: TranscriptionSegment): TranscriptionSegment[] {
+    const trimmed = seg.text.trim();
+    const parts = trimmed
+        .split(/(?<=[.!?])\s+(?=[A-Z])/)
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0);
+
+    if (parts.length <= 1) {
+        return [seg];
+    }
+
+    // Merge tiny <6 char fragments (e.g. "Yeah.") with neighbor so lines stay meaningful
+    const mergedParts: string[] = [];
+    for (const part of parts) {
+        if (mergedParts.length > 0 && part.length < 6) {
+            mergedParts[mergedParts.length - 1] += ` ${part}`;
+        } else {
+            mergedParts.push(part);
+        }
+    }
+    if (mergedParts.length <= 1) {
+        return [seg];
+    }
+
+    const totalChars = mergedParts.reduce((sum, p) => sum + p.length, 0);
+    const totalDur = seg.end - seg.start;
+    if (totalChars <= 0 || totalDur <= 0) {
+        return [seg];
+    }
+
+    const result: TranscriptionSegment[] = [];
+    let cursor = seg.start;
+    let consumed = 0;
+
+    for (let i = 0; i < mergedParts.length; i++) {
+        consumed += mergedParts[i].length;
+        const nextEnd =
+            i === mergedParts.length - 1
+                ? seg.end
+                : Number((seg.start + (totalDur * consumed) / totalChars).toFixed(3));
+        if (nextEnd > cursor) {
+            result.push({
+                id: seg.id,
+                start: Number(cursor.toFixed(3)),
+                end: nextEnd,
+                text: mergedParts[i],
+            });
+            cursor = nextEnd;
+        }
+    }
+
+    return result.length > 0 ? result : [seg];
+}
+
 /**
  * Formats transcript segments as `#id [timestamp]: text` into overlapping windows bounded by
- * character count. Using integer segment IDs prevents timestamp drift/hallucination while
- * timestamps allow direct alignment with show chapter markers in the episode description.
+ * character count. Splits multi-sentence Whisper segments so ad boundaries land cleanly on
+ * sentence starts/ends while integer segment IDs prevent timestamp drift/hallucination.
  */
 export function buildTranscriptWindows(
     transcription: NormalizedTranscription,
     maxWindowChars: number = 35_000,
     overlapSegments: number = 25
 ): { windows: TranscriptWindow[]; segmentsById: Map<number, TranscriptionSegment> } {
-    const segments: TranscriptionSegment[] = transcription.segments.filter(
+    const rawSegments: TranscriptionSegment[] = transcription.segments.filter(
         (seg) => seg.text.trim().length > 0 && seg.end > seg.start
     );
 
-    if (segments.length === 0) {
+    if (rawSegments.length === 0) {
         throw new Error(
             "Cannot extract ad intervals: transcription has no timestamped segments"
         );
     }
+
+    const hasMultipleSentences = rawSegments.some((seg) =>
+        /(?<=[.!?])\s+(?=[A-Z])/.test(seg.text.trim())
+    );
+    const segments: TranscriptionSegment[] = hasMultipleSentences
+        ? rawSegments.flatMap(splitSegmentBySentences).map((seg, idx) => ({
+              ...seg,
+              id: idx,
+          }))
+        : rawSegments;
 
     const segmentsById = new Map<number, TranscriptionSegment>();
     const formattedLines: string[] = [];
@@ -364,16 +428,16 @@ function buildPrompts(
         "You are a conservative, high-precision podcast audio editor detecting commercial advertisements to remove from episode audio.",
         "Precision matters more than recall: false positives delete genuine episode conversation. Many podcast episodes contain ZERO ads—returning an empty `ad_intervals` array is normal and expected when no ads appear.",
         "Each line begins with `#id [timestamp]: text`.",
-        "ONLY mark segments that are unambiguous paid sponsorships, dynamically inserted commercials, host-read ad spots, or explicit commercial promo reads that contain a clear commercial call-to-action (CTA) or unmistakable third-party commercial pitch (such as a spoken website URL like brand.com/show, promo/discount code, purchase/free-trial/download/visit instruction, or explicit 'sponsored by' / 'brought to you by' commercial message).",
-        "If an interval has NO clear spoken commercial call-to-action (CTA) or concrete advertiser pitch, omit it. Every `host_read`, `promo`, or `sponsor_mention` MUST identify a real commercial brand/product/external show in `sponsor`.",
+        "ONLY mark segments that are paid sponsorships, dynamically inserted commercials, host-read ad breaks, or explicit promo reads containing a real advertiser CTA (such as a spoken website URL/domain, promo/discount code, phone number, free quote/trial/inspection offer, giveaway/Patreon link, 'sponsored by' / 'brought to you by' phrasing, or an abrupt external broadcast commercial).",
+        "If an interval has NO explicit advertiser CTA or sponsorship phrasing, omit it. Every `host_read`, `promo`, or `sponsor_mention` MUST identify the real advertiser in `sponsor`.",
         "Strict exclusions — NEVER mark any of the following as ads:",
         "- The podcast's own show name, title, host introductions, or episode sign-offs (e.g. 'This is [Show Name]', 'Thanks for listening', 'See you next week').",
-        "- Inside jokes, sarcastic/parody 'brought to you by' shoutouts to hosts/friends/crew, humorous fake business ideas, or casual banter/merch mentions that lack a concrete external URL, promo code, or actionable commercial CTA.",
-        "- Discussion, analysis, debate, praise, or commentary about topics, guests, books, industries, policies, brands, cars, or current events related to the Episode Title or Episode Description—even if speakers sound supportive or persuasive.",
-        "- Speculative or 'implied' CTAs (e.g. hosts saying 'we should have a psychiatrist on' or discussing mental health/workplace stress is conversation, NOT an implied ad CTA).",
+        "- Inside jokes, sarcastic/parody 'brought to you by' shoutouts to hosts/friends/crew, humorous fake business ideas, or passing jokes without a real commercial offer.",
+        "- Normal conversation, reviews, opinions, or buying/selling/pricing advice about cars, gear, books, industries, policies, or topics related to the show—never treat hosts discussing what a vehicle or item costs or recommending a product in conversation as a paid ad.",
+        "- Speculative or 'implied' CTAs from non-commercial discussion or jokes about future guests.",
         "Use Show Name, Episode Title, and Episode Description as grounding context: match transcript `[timestamp]` markers against timestamped chapters in Episode Description—segments inside non-sponsor show chapters (such as `55:40 Job Security...` or guest discussion chapters like `01:00:29 Rich Rebuilds`) are episode content (NOT ads). Conversely, explicit sponsors listed in the description confirm real sponsor reads ONLY when that sponsor/offer is actually spoken in those transcript segments (never infer or hallucinate a sponsor from metadata alone).",
         "Do NOT emit low-confidence guesses—if you are not confident a segment is a real commercial ad or sponsor read, omit it.",
-        "Include the full ad read from its opening transition line to its closing call-to-action/disclaimer line using exact segment IDs from this window.",
+        "Always check the 1–5 segments right before an ad pitch and set `startSegmentId` to the exact opening break lead-in sentence (e.g. 'Folks taking a break...', 'Support is coming in from...', 'Guys, support of the show...', 'Brought to you by...', 'Sponsored by...'), even if the sponsor pitch continues conversationally. Similarly stop `endSegmentId` cleanly at the closing CTA/disclaimer without leaking into subsequent episode conversation.",
         `You MUST respond by calling the ${TOOL_NAME} tool conforming strictly to its JSON schema (or returning strictly valid JSON if tool invocation is disabled).`,
     ].join("\n");
 
@@ -431,6 +495,55 @@ function extractRawPayloadFromConverse(
     }
 
     return undefined;
+}
+
+const AD_LEAD_IN_PATTERNS: RegExp[] = [
+    /\b(?:folks,?\s+)?taking a break\b/i,
+    /\btake a quick break\b/i,
+    /\bquick break\b/i,
+    /\bsupport (?:of the show )?(?:is )?coming in\b/i,
+    /\bsupport for (?:this|today'?s) (?:episode|show) comes from\b/i,
+    /\b(?:this|today'?s) episode is (?:brought to you|sponsored) by\b/i,
+    /\bword from our sponsor/i,
+    /\bthanks to our sponsor/i,
+];
+
+function snapStartSegmentToLeadIn(
+    segmentsById: Map<number, TranscriptionSegment>,
+    startSegId: number,
+    windowStartId: number
+): TranscriptionSegment {
+    const baseSeg = segmentsById.get(startSegId)!;
+    const minId = Math.max(windowStartId, startSegId - 4);
+    let bestSeg = baseSeg;
+
+    for (let id = startSegId - 1; id >= minId; id--) {
+        const candidate = segmentsById.get(id);
+        if (!candidate) continue;
+        if (baseSeg.start - candidate.start > 25) break;
+
+        const nextSeg = segmentsById.get(id + 1);
+        const combined = nextSeg
+            ? `${candidate.text.trim()} ${nextSeg.text.trim()}`
+            : candidate.text.trim();
+
+        // Match lead-in directly inside candidate, or starting in candidate & finishing in nextSeg
+        const matchInCandidate = AD_LEAD_IN_PATTERNS.some((re) =>
+            re.test(candidate.text)
+        );
+        const matchAcrossBoundary =
+            !matchInCandidate &&
+            AD_LEAD_IN_PATTERNS.some((re) => {
+                const m = combined.match(re);
+                return m !== null && (m.index ?? 0) < candidate.text.trim().length;
+            });
+
+        if (matchInCandidate || matchAcrossBoundary) {
+            bestSeg = candidate;
+        }
+    }
+
+    return bestSeg;
 }
 
 async function extractWindowWithRetry(
@@ -528,12 +641,17 @@ async function extractWindowWithRetry(
                 break;
             }
 
-            const startSeg = segmentsById.get(item.startSegmentId);
+            const rawStartSeg = segmentsById.get(item.startSegmentId);
             const endSeg = segmentsById.get(item.endSegmentId);
-            if (!startSeg || !endSeg) {
-                rangeError = `Segment ID #${!startSeg ? item.startSegmentId : item.endSegmentId} does not exist in this transcript.`;
+            if (!rawStartSeg || !endSeg) {
+                rangeError = `Segment ID #${!rawStartSeg ? item.startSegmentId : item.endSegmentId} does not exist in this transcript.`;
                 break;
             }
+            const startSeg = snapStartSegmentToLeadIn(
+                segmentsById,
+                item.startSegmentId,
+                window.startSegmentId
+            );
 
             resolved.push({
                 startSeconds: startSeg.start,
@@ -561,6 +679,25 @@ async function extractWindowWithRetry(
     );
 }
 
+const COMMERCIAL_TEXT_SIGNAL =
+    /\b(?:dot\s+(?:com|org|net|io|co)|brought to you by|sponsored by|our sponsor|supporting the sponsors|support (?:of the show |for (?:this|today'?s) (?:episode|show) )?(?:is )?(?:coming in|comes from)|promo(?:\s*code)?|discount(?:\s*code)?|coupon|free (?:quote|trial|inspection|shipping)|no late fees|link in (?:the )?(?:description|show notes|bio)|check the show notes|enter to win|giveaway|patreon|subscribe to (?:it|the podcast))\b|\b[a-z0-9-]+\.(?:com|org|net|io|co|fm|ai|skin|app)\b|\b\d{1,2}\s*%\s*off\b|\$\d+\s*off\b/i;
+
+function intervalHasCommercialSignal(
+    segments: TranscriptionSegment[],
+    interval: AdInterval
+): boolean {
+    if (interval.adType === "dynamic_insertion") {
+        return true;
+    }
+    const text = segments
+        .filter(
+            (s) => s.end > interval.startSeconds && s.start < interval.endSeconds
+        )
+        .map((s) => s.text)
+        .join(" ");
+    return COMMERCIAL_TEXT_SIGNAL.test(text);
+}
+
 /**
  * Extracts and validates advertisement intervals from a normalized episode transcription
  * using AWS Bedrock Converse with strict schema enforcement and automatic repair retries.
@@ -583,6 +720,7 @@ export async function extractAdIntervals(
         maxWindowChars,
         overlapSegments
     );
+    const orderedSegments = Array.from(segmentsById.values());
 
     const rawIntervals: AdInterval[] = [];
     const totalUsage: AdExtractionUsage = { inputTokens: 0, outputTokens: 0 };
@@ -603,10 +741,14 @@ export async function extractAdIntervals(
         totalUsage.outputTokens += result.usage.outputTokens;
     }
 
-    const ad_intervals = normalizeAndMergeAdIntervals(rawIntervals, {
+    const filteredRaw = rawIntervals.filter((interval) =>
+        intervalHasCommercialSignal(orderedSegments, interval)
+    );
+
+    const ad_intervals = normalizeAndMergeAdIntervals(filteredRaw, {
         durationSeconds: transcription.durationSeconds,
         minConfidence: options.minConfidence ?? "medium",
-        minDurationSeconds: options.minDurationSeconds ?? 8.0,
+        minDurationSeconds: options.minDurationSeconds ?? 10.0,
         podcastTitle: options.podcastTitle,
         requireSponsorForNonDynamic: true,
     });

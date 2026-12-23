@@ -399,6 +399,77 @@ describe("adExtractor", () => {
         expect(result.ad_intervals[0].sponsor).toBe("Acme VPN");
     });
 
+    it("splits multi-sentence segments and snaps start backward to break lead-in", async () => {
+        const trans: NormalizedTranscription = {
+            durationSeconds: 120,
+            text: "Every bit here and there. Folks taking a break today because support is coming in from Ethos. Look I am 45. Get a quote at ethos.com.",
+            segments: [
+                {
+                    id: 0,
+                    start: 10,
+                    end: 16,
+                    text: "Every bit here and there. Folks taking a",
+                },
+                {
+                    id: 1,
+                    start: 16,
+                    end: 24,
+                    text: "break today because support is coming in from Ethos.",
+                },
+                {
+                    id: 2,
+                    start: 24,
+                    end: 50,
+                    text: "Look I am 45. Get a quote at ethos.com.",
+                },
+            ],
+        };
+
+        const { windows } = buildTranscriptWindows(trans);
+        // Sentence split separates "Every bit here and there." from "Folks taking a"
+        expect(windows[0].text).toContain("#0 [0:10]: Every bit here and there.");
+        expect(windows[0].text).toContain("#1 [0:");
+
+        const mockClient = {
+            send: jest.fn().mockResolvedValue({
+                stopReason: "tool_use",
+                usage: { inputTokens: 200, outputTokens: 40 },
+                output: {
+                    message: {
+                        role: "assistant",
+                        content: [
+                            {
+                                toolUse: {
+                                    toolUseId: "tu-snap",
+                                    name: "record_ad_intervals",
+                                    input: {
+                                        ad_intervals: [
+                                            {
+                                                startSegmentId: 3, // picked pitch body instead of lead-in #1/#2
+                                                endSegmentId: 4,
+                                                confidence: "high",
+                                                adType: "host_read",
+                                                sponsor: "Ethos",
+                                                reason: "Ethos ad",
+                                            },
+                                        ],
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                },
+            }),
+        };
+
+        const result = await extractAdIntervals(trans, { client: mockClient as any });
+        expect(result.ad_intervals).toHaveLength(1);
+        // Should snap back to segment #1 ("Folks taking a" after "Every bit here and there.") > 10s
+        expect(result.ad_intervals[0].startSeconds).toBeGreaterThan(12);
+        expect(result.ad_intervals[0].startSeconds).toBeLessThan(16);
+        expect(result.ad_intervals[0].endSeconds).toBe(50);
+    });
+
     it("drops tiny (<8s) stray ad hallucinations by default in extractAdIntervals", () => {
         const shortTrans: NormalizedTranscription = {
             durationSeconds: 100,
@@ -427,9 +498,73 @@ describe("adExtractor", () => {
                     reason: "Real commercial read",
                 },
             ],
-            { durationSeconds: shortTrans.durationSeconds, minDurationSeconds: 8.0 }
+            { durationSeconds: shortTrans.durationSeconds, minDurationSeconds: 10.0 }
         );
         expect(merged).toHaveLength(1);
         expect(merged[0].sponsor).toBe("Acme");
+    });
+
+    it("drops non-dynamic intervals lacking any commercial CTA/sponsorship signal in transcript", async () => {
+        const carChat: NormalizedTranscription = {
+            durationSeconds: 100,
+            text: "The 911 is great and costs 120k with analog gauges. Visit ethos.com/tire for a free quote.",
+            segments: [
+                {
+                    id: 0,
+                    start: 0,
+                    end: 30,
+                    text: "The 911 is great and costs 120k with analog gauges.",
+                },
+                {
+                    id: 1,
+                    start: 40,
+                    end: 70,
+                    text: "Visit ethos.com/tire for a free quote today.",
+                },
+            ],
+        };
+        const mockClient = {
+            send: jest.fn().mockResolvedValue({
+                stopReason: "tool_use",
+                usage: { inputTokens: 200, outputTokens: 50 },
+                output: {
+                    message: {
+                        role: "assistant",
+                        content: [
+                            {
+                                toolUse: {
+                                    toolUseId: "tu-sig",
+                                    name: "record_ad_intervals",
+                                    input: {
+                                        ad_intervals: [
+                                            {
+                                                startSegmentId: 0,
+                                                endSegmentId: 0,
+                                                confidence: "high",
+                                                adType: "host_read",
+                                                sponsor: "Porsche 911",
+                                                reason: "Car praise",
+                                            },
+                                            {
+                                                startSegmentId: 1,
+                                                endSegmentId: 1,
+                                                confidence: "high",
+                                                adType: "host_read",
+                                                sponsor: "Ethos",
+                                                reason: "Ethos CTA",
+                                            },
+                                        ],
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                },
+            }),
+        };
+
+        const result = await extractAdIntervals(carChat, { client: mockClient as any });
+        expect(result.ad_intervals).toHaveLength(1);
+        expect(result.ad_intervals[0].sponsor).toBe("Ethos");
     });
 });
