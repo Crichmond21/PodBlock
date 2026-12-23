@@ -1,0 +1,249 @@
+import {
+    AdminCreateUserCommand,
+    AdminDisableUserCommand,
+    AdminEnableUserCommand,
+    AdminGetUserCommand,
+    AdminSetUserPasswordCommand,
+    AttributeType,
+    CognitoIdentityProviderClient,
+} from "@aws-sdk/client-cognito-identity-provider";
+import { randomBytes } from "crypto";
+import { z } from "zod";
+import { UserProfileSchema, UserRoleSchema } from "../types/user";
+import { getUsersTableName } from "../utils/authMiddleware";
+import { DynamoDBHandler } from "../utils/dynamoDBHandler";
+import {
+    ApiRequestContext,
+    apiCallHandler,
+    jsonResponse,
+} from "../utils/restHandler";
+
+const cognitoClient = new CognitoIdentityProviderClient({});
+const usersDb = new DynamoDBHandler(UserProfileSchema, getUsersTableName());
+
+const InviteUserSchema = z.object({
+    email: z.string().email(),
+    role: UserRoleSchema.default("user"),
+});
+
+function extractSub(
+    attributes: AttributeType[] | undefined,
+    fallbackUsername?: string
+): string | undefined {
+    return (
+        attributes?.find((a) => a.Name === "sub")?.Value ?? fallbackUsername
+    );
+}
+
+function generatePermanentRandomPassword(): string {
+    // Satisfies uppercase, lowercase, digit, symbol, and >= 24 chars
+    return `Pb1!${randomBytes(24).toString("base64url")}`;
+}
+
+export const ListUsersAdminHandler: apiCallHandler = {
+    path: "/admin/users",
+    method: "GET",
+    requireAdmin: true,
+    handle: async (ctx: ApiRequestContext) => {
+        try {
+            const statusFilter = ctx.queryParams?.status;
+            const users = await usersDb.scanAll(
+                statusFilter
+                    ? {
+                          filterExpression: "#st = :st",
+                          expressionAttributeNames: { "#st": "status" },
+                          expressionAttributeValues: { ":st": statusFilter },
+                      }
+                    : undefined
+            );
+            return jsonResponse(200, { items: users });
+        } catch (error) {
+            console.error("Error listing users:", error);
+            return jsonResponse(500, { message: "Internal Server Error" });
+        }
+    },
+};
+
+export const InviteUserAdminHandler: apiCallHandler = {
+    path: "/admin/users",
+    method: "POST",
+    requireAdmin: true,
+    handle: async (ctx: ApiRequestContext) => {
+        try {
+            const parsed = InviteUserSchema.safeParse(ctx.body);
+            if (!parsed.success) {
+                return jsonResponse(400, {
+                    message: "Invalid invite request",
+                    errors: parsed.error.issues,
+                });
+            }
+
+            const userPoolId = process.env.COGNITO_USER_POOL_ID;
+            if (!userPoolId) {
+                throw new Error("COGNITO_USER_POOL_ID environment variable not set");
+            }
+
+            const email = parsed.data.email.trim().toLowerCase();
+            let userSub: string | undefined;
+
+            try {
+                const created = await cognitoClient.send(
+                    new AdminCreateUserCommand({
+                        UserPoolId: userPoolId,
+                        Username: email,
+                        UserAttributes: [
+                            { Name: "email", Value: email },
+                            { Name: "email_verified", Value: "true" },
+                        ],
+                        MessageAction: "SUPPRESS",
+                    })
+                );
+                userSub = extractSub(
+                    created.User?.Attributes,
+                    created.User?.Username
+                );
+
+                // Move user out of FORCE_CHANGE_PASSWORD so passwordless EMAIL_OTP works immediately
+                await cognitoClient.send(
+                    new AdminSetUserPasswordCommand({
+                        UserPoolId: userPoolId,
+                        Username: email,
+                        Password: generatePermanentRandomPassword(),
+                        Permanent: true,
+                    })
+                );
+            } catch (err: any) {
+                if (err?.name !== "UsernameExistsException") {
+                    throw err;
+                }
+                const existingCognito = await cognitoClient.send(
+                    new AdminGetUserCommand({
+                        UserPoolId: userPoolId,
+                        Username: email,
+                    })
+                );
+                userSub = extractSub(
+                    existingCognito.UserAttributes,
+                    existingCognito.Username
+                );
+                await cognitoClient.send(
+                    new AdminEnableUserCommand({
+                        UserPoolId: userPoolId,
+                        Username: email,
+                    })
+                );
+            }
+
+            if (!userSub) {
+                throw new Error("Could not resolve Cognito sub for invited user");
+            }
+
+            const existingProfile = await usersDb.read({ user_id: userSub });
+            const now = new Date().toISOString();
+            const profile = {
+                user_id: userSub,
+                email,
+                role: parsed.data.role,
+                status: "approved" as const,
+                invited_by: ctx.auth!.user_id,
+                created_at: existingProfile?.created_at ?? now,
+                updated_at: now,
+            };
+
+            await usersDb.write(profile);
+            return jsonResponse(201, { user: profile });
+        } catch (error) {
+            console.error("Error inviting user:", error);
+            return jsonResponse(500, { message: "Internal Server Error" });
+        }
+    },
+};
+
+export const ApproveUserAdminHandler: apiCallHandler = {
+    path: "/admin/users/{userId}/approve",
+    method: "POST",
+    requireAdmin: true,
+    handle: async (ctx: ApiRequestContext) => {
+        try {
+            const userId = ctx.pathParams.userId;
+            if (!userId) {
+                return jsonResponse(400, { message: "Missing userId path parameter" });
+            }
+
+            const profile = await usersDb.read({ user_id: userId });
+            if (!profile) {
+                return jsonResponse(404, { message: "User not found" });
+            }
+
+            const userPoolId = process.env.COGNITO_USER_POOL_ID;
+            if (userPoolId) {
+                await cognitoClient.send(
+                    new AdminEnableUserCommand({
+                        UserPoolId: userPoolId,
+                        Username: profile.email,
+                    })
+                );
+            }
+
+            const now = new Date().toISOString();
+            await usersDb.updateFields(
+                { user_id: userId },
+                { status: "approved", updated_at: now }
+            );
+
+            return jsonResponse(200, {
+                user: { ...profile, status: "approved", updated_at: now },
+            });
+        } catch (error) {
+            console.error("Error approving user:", error);
+            return jsonResponse(500, { message: "Internal Server Error" });
+        }
+    },
+};
+
+export const RevokeUserAdminHandler: apiCallHandler = {
+    path: "/admin/users/{userId}/revoke",
+    method: "POST",
+    requireAdmin: true,
+    handle: async (ctx: ApiRequestContext) => {
+        try {
+            const userId = ctx.pathParams.userId;
+            if (!userId) {
+                return jsonResponse(400, { message: "Missing userId path parameter" });
+            }
+            if (userId === ctx.auth!.user_id) {
+                return jsonResponse(400, {
+                    message: "Cannot revoke your own superuser account",
+                });
+            }
+
+            const profile = await usersDb.read({ user_id: userId });
+            if (!profile) {
+                return jsonResponse(404, { message: "User not found" });
+            }
+
+            const userPoolId = process.env.COGNITO_USER_POOL_ID;
+            if (userPoolId) {
+                await cognitoClient.send(
+                    new AdminDisableUserCommand({
+                        UserPoolId: userPoolId,
+                        Username: profile.email,
+                    })
+                );
+            }
+
+            const now = new Date().toISOString();
+            await usersDb.updateFields(
+                { user_id: userId },
+                { status: "revoked", updated_at: now }
+            );
+
+            return jsonResponse(200, {
+                user: { ...profile, status: "revoked", updated_at: now },
+            });
+        } catch (error) {
+            console.error("Error revoking user:", error);
+            return jsonResponse(500, { message: "Internal Server Error" });
+        }
+    },
+};

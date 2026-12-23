@@ -52,4 +52,4 @@ RUN cmake --build build -j --config Release
 WORKDIR /var/task
 
 # Set the CMD to the Lambda handler for consumer
-CMD [ "index.consumer" ]
+CMD [ "entries/consumer.handler" ]

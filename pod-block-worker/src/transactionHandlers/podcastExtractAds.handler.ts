@@ -120,7 +120,9 @@ export const extractEpisodeAds = async (
                 ad_intervals_s3_path: adIntervalsS3Key,
                 ad_extraction_completed_at: completedAt,
                 ad_extraction_usage: extractionResult.usage,
-            }
+                updated_at: completedAt,
+            },
+            ["error_message"]
         );
 
         const queueUrl = process.env.QUEUE_URL;

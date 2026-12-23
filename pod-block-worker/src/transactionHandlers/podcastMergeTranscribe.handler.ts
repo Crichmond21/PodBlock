@@ -132,13 +132,16 @@ export const mergeChunkTranscriptions = async (
 
         // Step 4: Update Episode in DynamoDB with completion status
         console.log(`[${episodeId}] Updating DynamoDB with completion status`);
+        const now = new Date().toISOString();
         await episodeDb.updateFields(
             { episode_guid: episodeId },
             {
                 extraction_status: transactionStatus.Succeess,
                 transcription_s3_path: finalTranscriptionKey,
-                transcription_completed_at: new Date().toISOString()
-            }
+                transcription_completed_at: now,
+                updated_at: now
+            },
+            ["error_message"]
         );
 
         // Step 5: Dispatch Podcast:ExtractAds to identify ad intervals

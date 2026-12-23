@@ -1,30 +1,139 @@
 import { APIGatewayProxyEventQueryStringParameters } from "aws-lambda";
+import { AuthContext } from "./authMiddleware";
 
-type requestDetails = {
-    path: string,
-    method: string,
+export interface ApiRequestContext {
+    method: string;
+    path: string;
+    queryParams?: APIGatewayProxyEventQueryStringParameters;
+    pathParams: Record<string, string>;
+    body?: unknown;
+    auth?: AuthContext;
 }
 
-export type apiCallHandler = requestDetails & {
-    handle: (queryParams?: APIGatewayProxyEventQueryStringParameters, requestBody?: unknown) => Promise<{ statusCode: number, body?: string /** stringified JSON */ }>
+export interface ApiResponse {
+    statusCode: number;
+    headers?: Record<string, string>;
+    body?: string;
 }
+
+export interface apiCallHandler {
+    path: string;
+    method: string;
+    requireAuth?: boolean;
+    requireAdmin?: boolean;
+    handle: (ctx: ApiRequestContext) => Promise<ApiResponse>;
+}
+
+export function jsonResponse(statusCode: number, data?: unknown): ApiResponse {
+    if (statusCode === 204 || data === undefined) {
+        return { statusCode };
+    }
+    return {
+        statusCode,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(data),
+    };
+}
+
+/**
+ * Matches a route template like `/me/podcasts/{podcastId}` against a request path,
+ * returning decoded path parameters on match or `null` otherwise.
+ */
+export function matchRoutePath(
+    template: string,
+    actualPath: string
+): Record<string, string> | null {
+    const cleanTemplate = template.replace(/\/+$/, "") || "/";
+    const cleanActual = actualPath.replace(/\/+$/, "") || "/";
+
+    const templateParts = cleanTemplate.split("/");
+    const actualParts = cleanActual.split("/");
+
+    if (templateParts.length !== actualParts.length) {
+        return null;
+    }
+
+    const params: Record<string, string> = {};
+    for (let i = 0; i < templateParts.length; i++) {
+        const tPart = templateParts[i];
+        const aPart = actualParts[i];
+
+        if (tPart.startsWith("{") && tPart.endsWith("}")) {
+            const paramName = tPart.slice(1, -1);
+            if (!aPart) return null;
+            params[paramName] = decodeURIComponent(aPart);
+        } else if (tPart !== aPart) {
+            return null;
+        }
+    }
+
+    return params;
+}
+
+export type AuthResolver = () => Promise<{
+    auth?: AuthContext;
+    errorResponse?: ApiResponse;
+}>;
 
 export class RestHandler {
     handlers: apiCallHandler[] = [];
 
     register(handler: apiCallHandler) {
-        this.handlers.push(handler)
+        this.handlers.push(handler);
     }
 
-    handle(request: requestDetails, queryParams?: APIGatewayProxyEventQueryStringParameters, requestBody?: unknown) {
-        console.log('Handling request')
-        const apiHandler = this.handlers.find(handler => handler.method === request.method && handler.path === request.path)
-        if (!apiHandler) {
-            return {
-                statusCode: 400,
-                body: `Unsupported api call: ${request.method} ${request.path}`
+    async handle(
+        request: { method: string; path: string },
+        queryParams?: APIGatewayProxyEventQueryStringParameters,
+        requestBody?: unknown,
+        resolveAuth?: AuthResolver
+    ): Promise<ApiResponse> {
+        let matchedHandler: apiCallHandler | undefined;
+        let pathParams: Record<string, string> = {};
+
+        for (const handler of this.handlers) {
+            if (handler.method.toUpperCase() !== request.method.toUpperCase()) {
+                continue;
+            }
+            const params = matchRoutePath(handler.path, request.path);
+            if (params !== null) {
+                matchedHandler = handler;
+                pathParams = params;
+                break;
             }
         }
-        return apiHandler.handle(queryParams, requestBody)
+
+        if (!matchedHandler) {
+            return jsonResponse(404, {
+                message: `Unsupported api call: ${request.method} ${request.path}`,
+            });
+        }
+
+        let auth: AuthContext | undefined;
+        if (matchedHandler.requireAuth !== false) {
+            if (!resolveAuth) {
+                return jsonResponse(401, { message: "Unauthorized" });
+            }
+            const authResult = await resolveAuth();
+            if (authResult.errorResponse) {
+                return authResult.errorResponse;
+            }
+            auth = authResult.auth;
+            if (!auth) {
+                return jsonResponse(401, { message: "Unauthorized" });
+            }
+            if (matchedHandler.requireAdmin && auth.role !== "admin") {
+                return jsonResponse(403, { message: "Admin access required" });
+            }
+        }
+
+        return matchedHandler.handle({
+            method: request.method,
+            path: request.path,
+            queryParams,
+            pathParams,
+            body: requestBody,
+            auth,
+        });
     }
 }

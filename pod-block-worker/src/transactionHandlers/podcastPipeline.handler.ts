@@ -6,10 +6,10 @@ import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3"
 import { SQSClient, SendMessageCommand } from "@aws-sdk/client-sqs"
 import * as fs from "fs"
 import * as path from "path"
-import axios from "axios"
 import ffmpeg from "fluent-ffmpeg"
 import ffmpegStatic from "ffmpeg-static"
 import { chunkWavFile, extractWavChunk, AudioChunk } from "../utils/audioChunker"
+import { safeDownloadAudioToFile } from "../utils/urlValidator"
 
 const s3Client = new S3Client({});
 const sqsClient = new SQSClient({});
@@ -39,11 +39,23 @@ const PodcastPipelineHandlerDef: sqsHandler = {
         let pipelineResult: PipelineResult | null = null;
 
         try {
-            // Update status to processing
-            await episodeDb.write({
-                ...episodeData,
-                extraction_status: transactionStatus.Processing
-            });
+            // Update status to processing (ensure item exists on legacy callers, otherwise partial update)
+            const existingEpisode = await episodeDb.read({ episode_guid: episodeId });
+            const now = new Date().toISOString();
+            if (existingEpisode) {
+                await episodeDb.updateFields(
+                    { episode_guid: episodeId },
+                    { extraction_status: transactionStatus.Processing, updated_at: now },
+                    ["error_message"]
+                );
+            } else {
+                await episodeDb.write({
+                    ...episodeData,
+                    extraction_status: transactionStatus.Processing,
+                    created_at: now,
+                    updated_at: now,
+                });
+            }
 
             const s3KeyPrefix = `${podcastId}/${episodeId}`;
             const tempMp3Path = path.join("/tmp", `${episodeId}.mp3`);
@@ -51,21 +63,10 @@ const PodcastPipelineHandlerDef: sqsHandler = {
 
             console.log(`[${episodeId}] Starting pipeline: download → convert → chunk`);
 
-            // Step 1: Download MP3 from RSS link
+            // Step 1: Download MP3 from RSS link (SSRF-safe, redirect-validated)
             console.log(`[${episodeId}] Downloading MP3 from ${episodeData.mp3_rss_link}`);
-            const response = await axios({
-                method: 'get',
-                url: episodeData.mp3_rss_link,
-                responseType: 'stream',
-                timeout: 300000 // 5 minutes
-            });
-
-            const writer = fs.createWriteStream(tempMp3Path);
-            response.data.pipe(writer);
-
-            await new Promise((resolve, reject) => {
-                writer.on('finish', resolve);
-                writer.on('error', reject);
+            await safeDownloadAudioToFile(episodeData.mp3_rss_link, tempMp3Path, {
+                timeoutMs: 300000,
             });
 
             const mp3Stats = fs.statSync(tempMp3Path);
@@ -134,13 +135,17 @@ const PodcastPipelineHandlerDef: sqsHandler = {
             };
 
             // Update status to awaiting transcription
-            await episodeDb.write({
-                ...episodeData,
-                extraction_status: transactionStatus.Transcribing,
-                path_to_s3: s3KeyPrefix,
-                chunk_count: chunkingResult.totalChunks,
-                chunks_metadata: chunkingResult.chunks
-            });
+            await episodeDb.updateFields(
+                { episode_guid: episodeId },
+                {
+                    extraction_status: transactionStatus.Transcribing,
+                    path_to_s3: s3KeyPrefix,
+                    chunk_count: chunkingResult.totalChunks,
+                    chunks_metadata: chunkingResult.chunks,
+                    updated_at: new Date().toISOString()
+                },
+                ["completed_chunk_indices"]
+            );
 
             // Trigger chunk transcriptions via SQS
             const queueUrl = process.env.QUEUE_URL;
@@ -178,11 +183,14 @@ const PodcastPipelineHandlerDef: sqsHandler = {
             console.error(`[${episodeId}] Error in PodcastPipelineHandler:`, error);
             
             try {
-                await episodeDb.write({
-                    ...episodeData,
-                    extraction_status: transactionStatus.Error,
-                    error_message: error instanceof Error ? error.message : String(error)
-                });
+                await episodeDb.updateFields(
+                    { episode_guid: episodeId },
+                    {
+                        extraction_status: transactionStatus.Error,
+                        error_message: error instanceof Error ? error.message : String(error),
+                        updated_at: new Date().toISOString()
+                    }
+                );
             } catch (dbError) {
                 console.error(`[${episodeId}] Failed to update error status in DynamoDB:`, dbError);
             }

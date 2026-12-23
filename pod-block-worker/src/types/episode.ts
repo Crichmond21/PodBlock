@@ -68,15 +68,19 @@ export const Episode = z.object({
         transactionStatus.Error,
         transactionStatus.Cancelled
     ]).default(transactionStatus.NotStarted),
-    episode_guid: z.string().uuid(),
+    episode_guid: z.string().min(1),
+    raw_guid: z.string().min(1).optional(),
     
     // "Foreign Keys"
-    podcast_id: z.string(),
+    podcast_id: z.string().min(1),
     path_to_s3: z.string().optional(),
+    created_at: z.string().datetime().optional(),
+    updated_at: z.string().datetime().optional(),
     
     // Multi-step transcription fields
     chunk_count: z.number().int().positive().optional(),
     chunks_metadata: z.array(AudioChunkSchema).optional(),
+    completed_chunk_indices: z.any().optional(),
     transcription_s3_path: z.string().optional(),
     transcription_completed_at: z.string().datetime().optional(),
 

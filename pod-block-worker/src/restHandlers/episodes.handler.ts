@@ -1,0 +1,302 @@
+import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { z } from "zod";
+import { Episode } from "../types/episode";
+import { DynamoDBHandler } from "../utils/dynamoDBHandler";
+import { computeDeterministicEpisodeId } from "../utils/episodeId";
+import { consumeDailyProcessingQuota } from "../utils/rateLimiter";
+import {
+    ApiRequestContext,
+    apiCallHandler,
+    jsonResponse,
+} from "../utils/restHandler";
+import { transactionStatus } from "../utils/transactionHandler";
+import { assertSafeExternalUrl } from "../utils/urlValidator";
+
+const s3Client = new S3Client({});
+const sqsClient = new SQSClient({});
+const EPISODE_TABLE = process.env.EPISODE_TABLE_NAME || "PodBlock-Episode";
+const ASSETS_BUCKET =
+    process.env.ASSETS_BUCKET_NAME || "pod-block-transcription-assets";
+const episodeDb = new DynamoDBHandler(Episode, EPISODE_TABLE);
+
+const IN_PROGRESS_STATUSES = new Set<transactionStatus>([
+    transactionStatus.Pending,
+    transactionStatus.Processing,
+    transactionStatus.Transcribing,
+    transactionStatus.Succeess,
+    transactionStatus.ExtractingAds,
+    transactionStatus.AdsExtracted,
+    transactionStatus.RemovingAds,
+]);
+
+const ProcessEpisodeRequestSchema = z.object({
+    podcast_id: z.string().min(1),
+    raw_guid: z.string().min(1),
+    title: z.string().min(1),
+    description: z.string().default(""),
+    date_published: z
+        .union([z.string(), z.date()])
+        .refine((val) => !Number.isNaN(new Date(val).getTime()), {
+            message: "Invalid date_published value",
+        })
+        .transform((val) => new Date(val).toISOString()),
+    mp3_rss_link: z.url(),
+});
+
+export function toEpisodeSummary(episode: z.infer<typeof Episode>) {
+    const completedChunks =
+        episode.completed_chunk_indices instanceof Set
+            ? episode.completed_chunk_indices.size
+            : Array.isArray(episode.completed_chunk_indices)
+              ? episode.completed_chunk_indices.length
+              : 0;
+
+    return {
+        episode_id: episode.episode_guid,
+        raw_guid: episode.raw_guid ?? episode.episode_guid,
+        podcast_id: episode.podcast_id,
+        title: episode.title,
+        description: episode.description,
+        date_published: episode.date_published,
+        status: episode.extraction_status,
+        chunk_count: episode.chunk_count ?? null,
+        completed_chunks: completedChunks,
+        clean_audio_duration_seconds:
+            episode.clean_audio_duration_seconds ?? null,
+        ads_removed_seconds: episode.ads_removed_seconds ?? null,
+        ad_count: episode.ad_intervals ? episode.ad_intervals.length : null,
+        updated_at: episode.updated_at ?? episode.ad_removal_completed_at ?? null,
+        error_message:
+            episode.extraction_status === transactionStatus.Error
+                ? (episode.error_message ?? "Processing failed")
+                : null,
+    };
+}
+
+export const ListPodcastEpisodesHandler: apiCallHandler = {
+    path: "/podcasts/{podcastId}/episodes",
+    method: "GET",
+    handle: async (ctx: ApiRequestContext) => {
+        try {
+            const podcastId = ctx.pathParams.podcastId;
+            if (!podcastId) {
+                return jsonResponse(400, { message: "Missing podcastId path parameter" });
+            }
+
+            const statusFilter = ctx.queryParams?.status;
+            const limitParam = ctx.queryParams?.limit
+                ? Number(ctx.queryParams.limit)
+                : 50;
+            const limit = Number.isFinite(limitParam)
+                ? Math.max(1, Math.min(100, limitParam))
+                : 50;
+
+            const result = await episodeDb.query({
+                indexName: "by-podcast-date",
+                keyConditionExpression: "podcast_id = :pid",
+                expressionAttributeValues: {
+                    ":pid": podcastId,
+                    ...(statusFilter ? { ":st": statusFilter } : {}),
+                },
+                ...(statusFilter
+                    ? {
+                          filterExpression: "extraction_status = :st",
+                      }
+                    : {}),
+                scanIndexForward: false,
+                limit,
+            });
+
+            return jsonResponse(200, {
+                items: result.items.map(toEpisodeSummary),
+            });
+        } catch (error) {
+            console.error("Error listing podcast episodes:", error);
+            return jsonResponse(500, { message: "Internal Server Error" });
+        }
+    },
+};
+
+export const GetEpisodeStatusHandler: apiCallHandler = {
+    path: "/episodes/{episodeId}",
+    method: "GET",
+    handle: async (ctx: ApiRequestContext) => {
+        try {
+            const episodeId = ctx.pathParams.episodeId;
+            if (!episodeId) {
+                return jsonResponse(400, { message: "Missing episodeId path parameter" });
+            }
+
+            const episode = await episodeDb.read({ episode_guid: episodeId });
+            if (!episode) {
+                return jsonResponse(404, { message: "Episode not found" });
+            }
+
+            return jsonResponse(200, toEpisodeSummary(episode));
+        } catch (error) {
+            console.error("Error getting episode status:", error);
+            return jsonResponse(500, { message: "Internal Server Error" });
+        }
+    },
+};
+
+export const ProcessEpisodeHandler: apiCallHandler = {
+    path: "/episodes/process",
+    method: "POST",
+    handle: async (ctx: ApiRequestContext) => {
+        try {
+            const parsed = ProcessEpisodeRequestSchema.safeParse(ctx.body);
+            if (!parsed.success) {
+                return jsonResponse(400, {
+                    message: "Invalid episode processing payload",
+                    errors: parsed.error.issues,
+                });
+            }
+
+            const data = parsed.data;
+            const episodeId = computeDeterministicEpisodeId(
+                data.podcast_id,
+                data.raw_guid
+            );
+
+            const existing = await episodeDb.read({ episode_guid: episodeId });
+            if (existing) {
+                if (existing.extraction_status === transactionStatus.Completed) {
+                    return jsonResponse(200, toEpisodeSummary(existing));
+                }
+                if (IN_PROGRESS_STATUSES.has(existing.extraction_status)) {
+                    return jsonResponse(202, toEpisodeSummary(existing));
+                }
+            }
+
+            try {
+                await assertSafeExternalUrl(data.mp3_rss_link);
+            } catch (urlError) {
+                return jsonResponse(400, {
+                    message:
+                        urlError instanceof Error
+                            ? urlError.message
+                            : "Invalid mp3_rss_link URL",
+                });
+            }
+
+            const quota = await consumeDailyProcessingQuota(ctx.auth!.user_id);
+            if (!quota.allowed) {
+                return jsonResponse(429, {
+                    message: `Daily processing limit (${quota.limit} new episodes/day) reached`,
+                });
+            }
+
+            const now = new Date().toISOString();
+            const newEpisode: z.infer<typeof Episode> = {
+                episode_guid: episodeId,
+                raw_guid: data.raw_guid,
+                podcast_id: data.podcast_id,
+                title: data.title,
+                description: data.description,
+                date_published: data.date_published,
+                mp3_rss_link: data.mp3_rss_link,
+                extraction_status: transactionStatus.Pending,
+                created_at: existing?.created_at ?? now,
+                updated_at: now,
+            };
+
+            try {
+                await episodeDb.write(
+                    newEpisode,
+                    "attribute_not_exists(episode_guid) OR extraction_status IN (:notStarted, :err, :cancelled)",
+                    {
+                        ":notStarted": transactionStatus.NotStarted,
+                        ":err": transactionStatus.Error,
+                        ":cancelled": transactionStatus.Cancelled,
+                    }
+                );
+            } catch (condErr: any) {
+                if (condErr?.name === "ConditionalCheckFailedException") {
+                    const raced = await episodeDb.read({ episode_guid: episodeId });
+                    if (raced) {
+                        const code =
+                            raced.extraction_status === transactionStatus.Completed
+                                ? 200
+                                : 202;
+                        return jsonResponse(code, toEpisodeSummary(raced));
+                    }
+                }
+                throw condErr;
+            }
+
+            const queueUrl = process.env.QUEUE_URL;
+            if (!queueUrl) {
+                throw new Error("QUEUE_URL environment variable not set");
+            }
+
+            await sqsClient.send(
+                new SendMessageCommand({
+                    QueueUrl: queueUrl,
+                    MessageBody: JSON.stringify(newEpisode),
+                    MessageAttributes: {
+                        eventType: {
+                            StringValue: "Podcast:Published",
+                            DataType: "String",
+                        },
+                    },
+                })
+            );
+
+            return jsonResponse(202, toEpisodeSummary(newEpisode));
+        } catch (error) {
+            console.error("Error queuing episode for processing:", error);
+            return jsonResponse(500, { message: "Internal Server Error" });
+        }
+    },
+};
+
+export const GetEpisodeAudioHandler: apiCallHandler = {
+    path: "/episodes/{episodeId}/audio",
+    method: "GET",
+    handle: async (ctx: ApiRequestContext) => {
+        try {
+            const episodeId = ctx.pathParams.episodeId;
+            if (!episodeId) {
+                return jsonResponse(400, { message: "Missing episodeId path parameter" });
+            }
+
+            const episode = await episodeDb.read({ episode_guid: episodeId });
+            if (!episode) {
+                return jsonResponse(404, { message: "Episode not found" });
+            }
+
+            if (
+                episode.extraction_status !== transactionStatus.Completed ||
+                !episode.clean_audio_s3_path
+            ) {
+                return jsonResponse(409, {
+                    message: "Clean audio is not ready yet",
+                    status: episode.extraction_status,
+                });
+            }
+
+            const expiresIn = 300;
+            const url = await getSignedUrl(
+                s3Client as any,
+                new GetObjectCommand({
+                    Bucket: ASSETS_BUCKET,
+                    Key: episode.clean_audio_s3_path,
+                }),
+                { expiresIn }
+            );
+
+            return jsonResponse(200, {
+                url,
+                expires_in: expiresIn,
+                duration_seconds: episode.clean_audio_duration_seconds ?? null,
+                ads_removed_seconds: episode.ads_removed_seconds ?? null,
+            });
+        } catch (error) {
+            console.error("Error generating pre-signed audio URL:", error);
+            return jsonResponse(500, { message: "Internal Server Error" });
+        }
+    },
+};

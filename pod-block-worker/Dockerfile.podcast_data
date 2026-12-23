@@ -14,8 +14,11 @@ COPY tsconfig.json ./
 RUN npm install -g typescript && \
     tsc
 
+# Prune heavy worker-only binaries from the API image
+RUN rm -rf node_modules/nodejs-whisper node_modules/ffmpeg-static
+
 # Copy the compiled files to Lambda handler location
 RUN cp -r dist/* ${LAMBDA_TASK_ROOT}/
 
-# Set the CMD to the Lambda handler for podcast_data_service
-CMD [ "index.podcastService" ]
+# Set the CMD to the Lambda handler for api_service
+CMD [ "entries/api.handler" ]

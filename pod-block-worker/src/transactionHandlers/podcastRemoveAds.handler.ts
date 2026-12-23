@@ -160,6 +160,7 @@ export const removeEpisodeAds = async (
             })
         );
 
+        const now = new Date().toISOString();
         await episodeDb.updateFields(
             { episode_guid: episodeId },
             {
@@ -168,8 +169,10 @@ export const removeEpisodeAds = async (
                 clean_audio_duration_seconds: actualCleanDuration,
                 ads_removed_seconds: removedDurationSeconds,
                 kept_audio_segments: keepSegments,
-                ad_removal_completed_at: new Date().toISOString(),
-            }
+                ad_removal_completed_at: now,
+                updated_at: now,
+            },
+            ["error_message"]
         );
 
         console.log(`[${episodeId}] Ad removal & audio stitching completed successfully`);

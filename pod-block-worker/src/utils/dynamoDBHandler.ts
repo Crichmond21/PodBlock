@@ -3,6 +3,9 @@ import {
   PutItemCommand,
   GetItemCommand,
   UpdateItemCommand,
+  DeleteItemCommand,
+  QueryCommand,
+  ScanCommand,
 } from "@aws-sdk/client-dynamodb";
 import { marshall, unmarshall } from "@aws-sdk/util-dynamodb";
 import { z } from "zod";
@@ -12,27 +15,38 @@ export class DynamoDBHandler<T extends z.ZodTypeAny> {
   private schema: T;
   private tableName: string;
 
-  constructor(schema: T, tableName: string) {
-    this.client = new DynamoDBClient({});
+  constructor(schema: T, tableName: string, client?: DynamoDBClient) {
+    this.client = client ?? new DynamoDBClient({});
     this.schema = schema;
     this.tableName = tableName;
   }
 
-  async write(data: z.infer<T>): Promise<void> {
+  async write(data: z.infer<T>, conditionExpression?: string, conditionValues?: Record<string, any>): Promise<void> {
     // Validate data using Zod schema
     const validatedData = this.schema.parse(data);
 
-    const params = {
+    const params: any = {
       TableName: this.tableName,
       Item: marshall(validatedData, {
         removeUndefinedValues: true,
       }),
     };
 
+    if (conditionExpression) {
+      params.ConditionExpression = conditionExpression;
+    }
+    if (conditionValues) {
+      params.ExpressionAttributeValues = marshall(conditionValues, {
+        removeUndefinedValues: true,
+      });
+    }
+
     try {
       await this.client.send(new PutItemCommand(params));
     } catch (error) {
-      console.error("Error writing to DynamoDB:", error);
+      if ((error as any)?.name !== "ConditionalCheckFailedException") {
+        console.error("Error writing to DynamoDB:", error);
+      }
       throw error;
     }
   }
@@ -58,20 +72,103 @@ export class DynamoDBHandler<T extends z.ZodTypeAny> {
     }
   }
 
+  async delete(key: Record<string, any>): Promise<void> {
+    try {
+      await this.client.send(
+        new DeleteItemCommand({
+          TableName: this.tableName,
+          Key: marshall(key),
+        })
+      );
+    } catch (error) {
+      console.error("Error deleting from DynamoDB:", error);
+      throw error;
+    }
+  }
+
+  async query(options: {
+    indexName?: string;
+    keyConditionExpression: string;
+    expressionAttributeNames?: Record<string, string>;
+    expressionAttributeValues: Record<string, any>;
+    filterExpression?: string;
+    scanIndexForward?: boolean;
+    limit?: number;
+    exclusiveStartKey?: Record<string, any>;
+  }): Promise<{ items: Array<z.infer<T>>; lastEvaluatedKey?: Record<string, any> }> {
+    const params: any = {
+      TableName: this.tableName,
+      KeyConditionExpression: options.keyConditionExpression,
+      ExpressionAttributeValues: marshall(options.expressionAttributeValues, {
+        removeUndefinedValues: true,
+      }),
+      ScanIndexForward: options.scanIndexForward,
+      Limit: options.limit,
+    };
+
+    if (options.indexName) params.IndexName = options.indexName;
+    if (options.expressionAttributeNames) params.ExpressionAttributeNames = options.expressionAttributeNames;
+    if (options.filterExpression) params.FilterExpression = options.filterExpression;
+    if (options.exclusiveStartKey) params.ExclusiveStartKey = options.exclusiveStartKey;
+
+    try {
+      const response = await this.client.send(new QueryCommand(params));
+      const items = (response.Items ?? []).map((item) =>
+        this.schema.parse(unmarshall(item))
+      );
+      return {
+        items,
+        lastEvaluatedKey: response.LastEvaluatedKey,
+      };
+    } catch (error) {
+      console.error("Error querying DynamoDB:", error);
+      throw error;
+    }
+  }
+
+  async scanAll(options?: {
+    filterExpression?: string;
+    expressionAttributeNames?: Record<string, string>;
+    expressionAttributeValues?: Record<string, any>;
+  }): Promise<Array<z.infer<T>>> {
+    const params: any = {
+      TableName: this.tableName,
+    };
+    if (options?.filterExpression) params.FilterExpression = options.filterExpression;
+    if (options?.expressionAttributeNames) params.ExpressionAttributeNames = options.expressionAttributeNames;
+    if (options?.expressionAttributeValues) {
+      params.ExpressionAttributeValues = marshall(options.expressionAttributeValues, {
+        removeUndefinedValues: true,
+      });
+    }
+
+    try {
+      const response = await this.client.send(new ScanCommand(params));
+      return (response.Items ?? []).map((item) =>
+        this.schema.parse(unmarshall(item))
+      );
+    } catch (error) {
+      console.error("Error scanning DynamoDB:", error);
+      throw error;
+    }
+  }
+
   async updateFields(
     key: Record<string, any>,
-    updates: Record<string, any>
+    updates: Record<string, any>,
+    removeAttrs: string[] = []
   ): Promise<void> {
     const entries = Object.entries(updates).filter(
       ([, value]) => value !== undefined
     );
-    if (entries.length === 0) {
+    if (entries.length === 0 && removeAttrs.length === 0) {
       return;
     }
 
     const expressionAttributeNames: Record<string, string> = {};
     const expressionAttributeValues: Record<string, any> = {};
     const setExpressions: string[] = [];
+    const removeExpressions: string[] = [];
 
     entries.forEach(([attr, value], index) => {
       const namePlaceholder = `#attr${index}`;
@@ -81,15 +178,28 @@ export class DynamoDBHandler<T extends z.ZodTypeAny> {
       setExpressions.push(`${namePlaceholder} = ${valuePlaceholder}`);
     });
 
-    const params = {
+    removeAttrs.forEach((attr, index) => {
+      const namePlaceholder = `#rem${index}`;
+      expressionAttributeNames[namePlaceholder] = attr;
+      removeExpressions.push(namePlaceholder);
+    });
+
+    const clauses: string[] = [];
+    if (setExpressions.length > 0) clauses.push(`SET ${setExpressions.join(", ")}`);
+    if (removeExpressions.length > 0) clauses.push(`REMOVE ${removeExpressions.join(", ")}`);
+
+    const params: any = {
       TableName: this.tableName,
       Key: marshall(key),
-      UpdateExpression: `SET ${setExpressions.join(", ")}`,
+      UpdateExpression: clauses.join(" "),
       ExpressionAttributeNames: expressionAttributeNames,
-      ExpressionAttributeValues: marshall(expressionAttributeValues, {
-        removeUndefinedValues: true,
-      }),
     };
+
+    if (Object.keys(expressionAttributeValues).length > 0) {
+      params.ExpressionAttributeValues = marshall(expressionAttributeValues, {
+        removeUndefinedValues: true,
+      });
+    }
 
     try {
       await this.client.send(new UpdateItemCommand(params));

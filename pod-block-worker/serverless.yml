@@ -5,83 +5,312 @@ provider:
   name: aws
   region: us-east-1
   httpApi:
-    cors: true
-  environment:
-    QUEUE_URL: "https://sqs.us-east-1.amazonaws.com/${aws:accountId}/pod-block-podcast-queue"
-  iam:
-    role:
-      statements:
-        - Effect: Allow
-          Action: 
-            - dynamodb:GetItem
-            - dynamodb:PutItem
-            - dynamodb:UpdateItem
-            - dynamodb:BatchGetItem
-            - dynamodb:Scan
-          Resource: "*"
-        - Effect: Allow
-          Action:
-            - s3:GetObject
-            - s3:PutObject
-          Resource: "arn:aws:s3:::pod-block-transcription-assets/*"
-        - Effect: Allow
-          Action:
-            - sqs:SendMessage
-          Resource: "arn:aws:sqs:us-east-1:${aws:accountId}:pod-block-podcast-queue"
-        - Effect: Allow
-          Action:
-            - bedrock:InvokeModel
-          Resource: "*"
+    cors:
+      allowedOrigins:
+        - ${env:CORS_ALLOWED_ORIGIN, 'http://localhost:3000'}
+      allowedHeaders:
+        - Authorization
+        - Content-Type
+      allowedMethods:
+        - GET
+        - PUT
+        - POST
+        - DELETE
+        - OPTIONS
+      maxAge: 86400
+    authorizers:
+      cognitoJwt:
+        type: jwt
+        identitySource: $request.header.Authorization
+        issuerUrl: !GetAtt PodBlockUserPool.ProviderURL
+        audience:
+          - !Ref PodBlockUserPoolClient
 
 functions:
-  producer_service:
-    image: ${aws:accountId}.dkr.ecr.${aws:region}.amazonaws.com/pod-block-producer:latest
-    timeout: 30
-    memorySize: 1024
-    architecture: x86_64
-    events:
-      - httpApi:
-          method: post
-          path: /produce
-  
-  podcast_data_service:
+  api_service:
     image: ${aws:accountId}.dkr.ecr.${aws:region}.amazonaws.com/pod-block-podcast-data:latest
-    timeout: 30
+    role: ApiServiceRole
+    timeout: 29
     memorySize: 1024
     architecture: x86_64
+    environment:
+      QUEUE_URL: !Ref PodcastQueue
+      EPISODE_TABLE_NAME: PodBlock-Episode
+      USERS_TABLE_NAME: PodBlock-Users
+      USER_PODCASTS_TABLE_NAME: PodBlock-UserPodcasts
+      RATE_LIMITS_TABLE_NAME: PodBlock-RateLimits
+      ASSETS_BUCKET_NAME: pod-block-transcription-assets
+      COGNITO_USER_POOL_ID: !Ref PodBlockUserPool
+      SUPERUSER_EMAIL: ${env:SUPERUSER_EMAIL, 'cman5687@gmail.com'}
+      MAX_NEW_JOBS_PER_USER_PER_DAY: ${env:MAX_NEW_JOBS_PER_USER_PER_DAY, '20'}
     events:
       - httpApi:
+          method: get
+          path: /me
+          authorizer:
+            name: cognitoJwt
+      - httpApi:
+          method: get
+          path: /me/podcasts
+          authorizer:
+            name: cognitoJwt
+      - httpApi:
+          method: put
+          path: /me/podcasts/{podcastId}
+          authorizer:
+            name: cognitoJwt
+      - httpApi:
+          method: delete
+          path: /me/podcasts/{podcastId}
+          authorizer:
+            name: cognitoJwt
+      - httpApi:
+          method: get
+          path: /podcasts/{podcastId}/episodes
+          authorizer:
+            name: cognitoJwt
+      - httpApi:
+          method: get
+          path: /episodes/{episodeId}
+          authorizer:
+            name: cognitoJwt
+      - httpApi:
           method: post
-          path: /podcast
+          path: /episodes/process
+          authorizer:
+            name: cognitoJwt
       - httpApi:
           method: get
-          path: /podcast
+          path: /episodes/{episodeId}/audio
+          authorizer:
+            name: cognitoJwt
       - httpApi:
           method: get
-          path: /podcastList
+          path: /admin/users
+          authorizer:
+            name: cognitoJwt
       - httpApi:
-          method: get
-          path: /episode
+          method: post
+          path: /admin/users
+          authorizer:
+            name: cognitoJwt
       - httpApi:
-          method: get
-          path: /episodeList
-  
+          method: post
+          path: /admin/users/{userId}/approve
+          authorizer:
+            name: cognitoJwt
+      - httpApi:
+          method: post
+          path: /admin/users/{userId}/revoke
+          authorizer:
+            name: cognitoJwt
+
   consumer:
     image: ${aws:accountId}.dkr.ecr.${aws:region}.amazonaws.com/pod-block-consumer:latest
+    role: ConsumerServiceRole
     timeout: 900
     memorySize: 3008
     ephemeralStorageSize: 2048
     architecture: x86_64
     environment:
+      QUEUE_URL: !Ref PodcastQueue
       AD_EXTRACTION_MODEL_ID: ${env:AD_EXTRACTION_MODEL_ID, 'us.amazon.nova-lite-v1:0'}
+      AD_REMOVAL_MIN_CONFIDENCE: ${env:AD_REMOVAL_MIN_CONFIDENCE, 'low'}
     events:
       - sqs:
-          arn: "arn:aws:sqs:us-east-1:${aws:accountId}:pod-block-podcast-queue"
+          arn: !GetAtt PodcastQueue.Arn
           batchSize: 1
+          maximumConcurrency: 5
           functionResponseType: ReportBatchItemFailures
 
 resources:
+  Conditions:
+    HasSesSender: !Not
+      - !Equals
+        - ${env:SES_SOURCE_ARN, ''}
+        - ''
+
+  extensions:
+    HttpApiStage:
+      Properties:
+        DefaultRouteSettings:
+          ThrottlingBurstLimit: 50
+          ThrottlingRateLimit: 25
+        RouteSettings:
+          "POST /episodes/process":
+            ThrottlingBurstLimit: 5
+            ThrottlingRateLimit: 2
+
   Resources:
+    PodBlockUserPool:
+      Type: AWS::Cognito::UserPool
+      Properties:
+        UserPoolName: pod-block-users-${sls:stage}
+        UserPoolTier: ESSENTIALS
+        UsernameAttributes:
+          - email
+        AutoVerifiedAttributes:
+          - email
+        AdminCreateUserConfig:
+          AllowAdminCreateUserOnly: true
+        Policies: !If
+          - HasSesSender
+          - PasswordPolicy:
+              MinimumLength: 16
+              RequireLowercase: true
+              RequireNumbers: true
+              RequireSymbols: true
+              RequireUppercase: true
+            SignInPolicy:
+              AllowedFirstAuthFactors:
+                - PASSWORD
+                - EMAIL_OTP
+          - PasswordPolicy:
+              MinimumLength: 16
+              RequireLowercase: true
+              RequireNumbers: true
+              RequireSymbols: true
+              RequireUppercase: true
+        EmailConfiguration: !If
+          - HasSesSender
+          - EmailSendingAccount: DEVELOPER
+            SourceArn: ${env:SES_SOURCE_ARN, ''}
+            From: ${env:SES_FROM_EMAIL, 'no-reply@localhost'}
+          - EmailSendingAccount: COGNITO_DEFAULT
+
+    PodBlockUserPoolClient:
+      Type: AWS::Cognito::UserPoolClient
+      Properties:
+        ClientName: pod-block-app-${sls:stage}
+        UserPoolId: !Ref PodBlockUserPool
+        GenerateSecret: false
+        ExplicitAuthFlows:
+          - ALLOW_USER_AUTH
+          - ALLOW_USER_SRP_AUTH
+          - ALLOW_REFRESH_TOKEN_AUTH
+        RefreshTokenValidity: 365
+        AccessTokenValidity: 60
+        IdTokenValidity: 60
+        TokenValidityUnits:
+          RefreshToken: days
+          AccessToken: minutes
+          IdToken: minutes
+        PreventUserExistenceErrors: ENABLED
+
+    ApiServiceRole:
+      Type: AWS::IAM::Role
+      Properties:
+        RoleName: pod-block-worker-${sls:stage}-api-role
+        AssumeRolePolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: lambda.amazonaws.com
+              Action: sts:AssumeRole
+        ManagedPolicyArns:
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        Policies:
+          - PolicyName: PodBlockApiPolicy
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - dynamodb:GetItem
+                    - dynamodb:PutItem
+                    - dynamodb:UpdateItem
+                    - dynamodb:DeleteItem
+                    - dynamodb:Query
+                    - dynamodb:Scan
+                  Resource:
+                    - !GetAtt PodBlockUsers.Arn
+                - Effect: Allow
+                  Action:
+                    - dynamodb:GetItem
+                    - dynamodb:PutItem
+                    - dynamodb:DeleteItem
+                    - dynamodb:Query
+                  Resource:
+                    - !GetAtt PodBlockUserPodcasts.Arn
+                - Effect: Allow
+                  Action:
+                    - dynamodb:GetItem
+                    - dynamodb:PutItem
+                    - dynamodb:Query
+                  Resource:
+                    - !GetAtt Episode.Arn
+                    - !Join
+                      - ''
+                      - - !GetAtt Episode.Arn
+                        - '/index/*'
+                - Effect: Allow
+                  Action:
+                    - dynamodb:UpdateItem
+                  Resource:
+                    - !GetAtt PodBlockRateLimits.Arn
+                - Effect: Allow
+                  Action:
+                    - sqs:SendMessage
+                  Resource:
+                    - !GetAtt PodcastQueue.Arn
+                - Effect: Allow
+                  Action:
+                    - s3:GetObject
+                  Resource: "arn:aws:s3:::pod-block-transcription-assets/*/*/clean_audio.mp3"
+                - Effect: Allow
+                  Action:
+                    - cognito-idp:AdminCreateUser
+                    - cognito-idp:AdminSetUserPassword
+                    - cognito-idp:AdminGetUser
+                    - cognito-idp:AdminEnableUser
+                    - cognito-idp:AdminDisableUser
+                  Resource:
+                    - !GetAtt PodBlockUserPool.Arn
+
+    ConsumerServiceRole:
+      Type: AWS::IAM::Role
+      Properties:
+        RoleName: pod-block-worker-${sls:stage}-consumer-role
+        AssumeRolePolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: lambda.amazonaws.com
+              Action: sts:AssumeRole
+        ManagedPolicyArns:
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        Policies:
+          - PolicyName: PodBlockConsumerPolicy
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - dynamodb:GetItem
+                    - dynamodb:PutItem
+                    - dynamodb:UpdateItem
+                  Resource:
+                    - !GetAtt Episode.Arn
+                - Effect: Allow
+                  Action:
+                    - s3:GetObject
+                    - s3:PutObject
+                  Resource: "arn:aws:s3:::pod-block-transcription-assets/*"
+                - Effect: Allow
+                  Action:
+                    - sqs:SendMessage
+                    - sqs:ReceiveMessage
+                    - sqs:DeleteMessage
+                    - sqs:GetQueueAttributes
+                  Resource:
+                    - !GetAtt PodcastQueue.Arn
+                - Effect: Allow
+                  Action:
+                    - bedrock:InvokeModel
+                  Resource: "*"
+
     PodcastDeadLetterQueue:
       Type: AWS::SQS::Queue
       Properties:
@@ -102,36 +331,88 @@ resources:
       Type: AWS::DynamoDB::Table
       Properties:
         TableName: PodBlock-Episode
+        BillingMode: PAY_PER_REQUEST
         AttributeDefinitions:
           - AttributeName: episode_guid
+            AttributeType: S
+          - AttributeName: podcast_id
+            AttributeType: S
+          - AttributeName: date_published
             AttributeType: S
         KeySchema:
           - AttributeName: episode_guid
             KeyType: HASH
-        ProvisionedThroughput:
-          ReadCapacityUnits: 1
-          WriteCapacityUnits: 1
+        GlobalSecondaryIndexes:
+          - IndexName: by-podcast-date
+            KeySchema:
+              - AttributeName: podcast_id
+                KeyType: HASH
+              - AttributeName: date_published
+                KeyType: RANGE
+            Projection:
+              ProjectionType: ALL
+
     Podcast:
       Type: AWS::DynamoDB::Table
       Properties:
         TableName: PodBlock-Podcast
+        BillingMode: PAY_PER_REQUEST
         AttributeDefinitions:
           - AttributeName: id
             AttributeType: S
         KeySchema:
           - AttributeName: id
             KeyType: HASH
-        ProvisionedThroughput:
-          ReadCapacityUnits: 1
-          WriteCapacityUnits: 1
+
+    PodBlockUsers:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: PodBlock-Users
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: user_id
+            AttributeType: S
+        KeySchema:
+          - AttributeName: user_id
+            KeyType: HASH
+
+    PodBlockUserPodcasts:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: PodBlock-UserPodcasts
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: user_id
+            AttributeType: S
+          - AttributeName: podcast_id
+            AttributeType: S
+        KeySchema:
+          - AttributeName: user_id
+            KeyType: HASH
+          - AttributeName: podcast_id
+            KeyType: RANGE
+
+    PodBlockRateLimits:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: PodBlock-RateLimits
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: limit_key
+            AttributeType: S
+        KeySchema:
+          - AttributeName: limit_key
+            KeyType: HASH
+        TimeToLiveSpecification:
+          AttributeName: ttl
+          Enabled: true
+
     Transcriptions:
       Type: AWS::S3::Bucket
       Properties:
         BucketName: pod-block-transcription-assets
         VersioningConfiguration:
           Status: Enabled
-    
-
 
 plugins:
   - serverless-lift

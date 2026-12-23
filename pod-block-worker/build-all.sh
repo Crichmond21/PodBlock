@@ -17,18 +17,11 @@ echo "=========================================="
 "${SCRIPT_DIR}/build-and-push.sh" "consumer" "Dockerfile.consumer" "pod-block-consumer" "${IMAGE_TAG}"
 echo ""
 
-# Build producer service
+# Build API service
 echo "=========================================="
-echo "Building producer service..."
+echo "Building api service..."
 echo "=========================================="
-"${SCRIPT_DIR}/build-and-push.sh" "producer" "Dockerfile.producer" "pod-block-producer" "${IMAGE_TAG}"
-echo ""
-
-# Build podcast_data service
-echo "=========================================="
-echo "Building podcast_data service..."
-echo "=========================================="
-"${SCRIPT_DIR}/build-and-push.sh" "podcast_data" "Dockerfile.podcast_data" "pod-block-podcast-data" "${IMAGE_TAG}"
+"${SCRIPT_DIR}/build-and-push.sh" "api" "Dockerfile.podcast_data" "pod-block-podcast-data" "${IMAGE_TAG}"
 echo ""
 
 echo "=========================================="
