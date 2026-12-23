@@ -17,6 +17,10 @@ import {
     ListMyPodcastsHandler,
     SaveMyPodcastHandler,
 } from "../restHandlers/me.handler";
+import {
+    FetchPodcastFeedHandler,
+    SearchPodcastsHandler,
+} from "../restHandlers/registry.handler";
 import { authenticateAndAuthorize } from "../utils/authMiddleware";
 import { jsonResponse, RestHandler } from "../utils/restHandler";
 
@@ -35,6 +39,9 @@ function getRestHandler(): RestHandler {
         apiRestHandler.register(GetEpisodeStatusHandler);
         apiRestHandler.register(ProcessEpisodeHandler);
         apiRestHandler.register(GetEpisodeAudioHandler);
+
+        apiRestHandler.register(SearchPodcastsHandler);
+        apiRestHandler.register(FetchPodcastFeedHandler);
 
         apiRestHandler.register(ListUsersAdminHandler);
         apiRestHandler.register(InviteUserAdminHandler);

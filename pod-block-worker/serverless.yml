@@ -7,7 +7,9 @@ provider:
   httpApi:
     cors:
       allowedOrigins:
-        - ${env:CORS_ALLOWED_ORIGIN, 'http://localhost:3000'}
+        - http://localhost:5173
+        - http://localhost:3000
+        - ${env:CORS_ALLOWED_ORIGIN, 'http://localhost:5173'}
       allowedHeaders:
         - Authorization
         - Content-Type
@@ -86,6 +88,16 @@ functions:
             name: cognitoJwt
       - httpApi:
           method: get
+          path: /podcasts/search
+          authorizer:
+            name: cognitoJwt
+      - httpApi:
+          method: get
+          path: /podcasts/feed
+          authorizer:
+            name: cognitoJwt
+      - httpApi:
+          method: get
           path: /admin/users
           authorizer:
             name: cognitoJwt
@@ -136,10 +148,6 @@ resources:
         DefaultRouteSettings:
           ThrottlingBurstLimit: 50
           ThrottlingRateLimit: 25
-        RouteSettings:
-          "POST /episodes/process":
-            ThrottlingBurstLimit: 5
-            ThrottlingRateLimit: 2
 
   Resources:
     PodBlockUserPool:
@@ -413,6 +421,21 @@ resources:
         BucketName: pod-block-transcription-assets
         VersioningConfiguration:
           Status: Enabled
+        CorsConfiguration:
+          CorsRules:
+            - AllowedMethods:
+                - GET
+                - HEAD
+              AllowedOrigins:
+                - '*'
+              AllowedHeaders:
+                - Range
+              ExposedHeaders:
+                - Accept-Ranges
+                - Content-Range
+                - Content-Length
+                - Content-Type
+              MaxAge: 86400
 
 plugins:
   - serverless-lift

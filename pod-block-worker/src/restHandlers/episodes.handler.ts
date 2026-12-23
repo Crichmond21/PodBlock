@@ -278,7 +278,7 @@ export const GetEpisodeAudioHandler: apiCallHandler = {
                 });
             }
 
-            const expiresIn = 300;
+            const expiresIn = 14400; // 4 hours so paused/resumed Range requests don't expire mid-episode
             const url = await getSignedUrl(
                 s3Client as any,
                 new GetObjectCommand({

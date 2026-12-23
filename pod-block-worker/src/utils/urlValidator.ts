@@ -216,3 +216,51 @@ export async function safeDownloadAudioToFile(
 
     throw new Error(`Exceeded maximum redirects (${maxRedirects})`);
 }
+
+/**
+ * Fetches text/XML/JSON from an external URL with SSRF protection at every redirect hop
+ * and strict size/timeout bounds.
+ */
+export async function safeFetchText(
+    url: string,
+    options: SafeDownloadOptions & { headers?: Record<string, string> } = {}
+): Promise<string> {
+    const maxRedirects = options.maxRedirects ?? 5;
+    const maxBytes = options.maxBytes ?? 5 * 1024 * 1024; // 5 MB
+    const timeoutMs = options.timeoutMs ?? 10_000;
+    const dnsLookup = options.dnsLookup ?? defaultDnsLookup;
+
+    let currentUrl = url;
+
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+        await assertSafeExternalUrl(currentUrl, dnsLookup);
+
+        const response = await axios({
+            method: "get",
+            url: currentUrl,
+            responseType: "text",
+            timeout: timeoutMs,
+            maxBytes,
+            maxContentLength: maxBytes,
+            maxRedirects: 0,
+            headers: options.headers,
+            validateStatus: (status) => status >= 200 && status < 400,
+        } as any);
+
+        if (response.status >= 300 && response.status < 400) {
+            const location = response.headers?.location;
+            if (!location || typeof location !== "string") {
+                throw new Error(`Redirect (${response.status}) missing Location header`);
+            }
+            currentUrl = new URL(location, currentUrl).toString();
+            continue;
+        }
+
+        if (typeof response.data !== "string") {
+            return JSON.stringify(response.data);
+        }
+        return response.data;
+    }
+
+    throw new Error(`Exceeded maximum redirects (${maxRedirects})`);
+}
