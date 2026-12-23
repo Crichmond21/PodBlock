@@ -131,7 +131,7 @@ functions:
       AD_REMOVAL_MIN_CONFIDENCE: ${env:AD_REMOVAL_MIN_CONFIDENCE, 'low'}
     events:
       - sqs:
-          arn: !GetAtt PodcastQueue.Arn
+          arn: "arn:aws:sqs:us-east-1:${aws:accountId}:pod-block-podcast-queue"
           batchSize: 1
           maximumConcurrency: 5
           functionResponseType: ReportBatchItemFailures
