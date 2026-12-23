@@ -5,6 +5,9 @@ import {
     buildFfmpegFilterScript,
     computeKeepSegments,
     parseFfmpegDuration,
+    parseFfmpegSilenceOutput,
+    pickClosestSilenceMidpoint,
+    snapAdIntervalsToSilence,
     stitchCleanAudio,
 } from "../utils/audioStitcher";
 
@@ -133,5 +136,106 @@ describe("audioStitcher", () => {
         } finally {
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }
+    });
+
+    it("parses ffmpeg silencedetect stderr relative to window start", () => {
+        const stderr = [
+            "[silencedetect @ 0x1] silence_start: 1.100",
+            "[silencedetect @ 0x1] silence_end: 1.500 | silence_duration: 0.400",
+            "[silencedetect @ 0x1] silence_start: 3.800",
+            "[silencedetect @ 0x1] silence_end: 4.100 | silence_duration: 0.300",
+        ].join("\n");
+
+        expect(parseFfmpegSilenceOutput(stderr, 927.5)).toEqual([
+            {
+                startSeconds: 928.6,
+                endSeconds: 929.0,
+                midpointSeconds: 928.8,
+                durationSeconds: 0.4,
+            },
+            {
+                startSeconds: 931.3,
+                endSeconds: 931.6,
+                midpointSeconds: 931.45,
+                durationSeconds: 0.3,
+            },
+        ]);
+    });
+
+    it("snaps ad edges to closest silence midpoints within bounds and falls back on errors", async () => {
+        const ads = [
+            {
+                startSeconds: 0,
+                endSeconds: 43.72,
+                confidence: "high" as const,
+                adType: "dynamic_insertion" as const,
+                reason: "Pre-roll DAI",
+            },
+            {
+                startSeconds: 929.92,
+                endSeconds: 1052.47,
+                confidence: "high" as const,
+                adType: "host_read" as const,
+                reason: "Ethos + LeafFilter",
+            },
+            {
+                startSeconds: 1705.66,
+                endSeconds: 1820.0,
+                confidence: "high" as const,
+                adType: "host_read" as const,
+                reason: "Aura + Hagerty",
+            },
+        ];
+
+        const detectMock = jest.fn(async (_path: string, center: number) => {
+            if (Math.abs(center - 43.72) < 1) {
+                return [
+                    { startSeconds: 44.1, endSeconds: 44.7, midpointSeconds: 44.4, durationSeconds: 0.6 },
+                ];
+            }
+            if (Math.abs(center - 929.92) < 1) {
+                return [
+                    { startSeconds: 929.1, endSeconds: 929.7, midpointSeconds: 929.4, durationSeconds: 0.6 },
+                ];
+            }
+            if (Math.abs(center - 1052.47) < 1) {
+                // Outside 2.0s maxSnapSeconds -> should not snap
+                return [
+                    { startSeconds: 1055.0, endSeconds: 1055.4, midpointSeconds: 1055.2, durationSeconds: 0.4 },
+                ];
+            }
+            throw new Error("simulated probe failure");
+        });
+
+        const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+            const snapped = await snapAdIntervalsToSilence("audio.mp3", 6805, ads, {
+                maxSnapSeconds: 2.0,
+                detectSilenceFn: detectMock,
+            });
+
+            // Start at 0s must stay 0s without probing; end 43.72s snaps to 44.4s
+            expect(snapped[0].startSeconds).toBe(0);
+            expect(snapped[0].endSeconds).toBe(44.4);
+
+            // 929.92 snaps to 929.4; 1052.47 stays untouched (>2s away)
+            expect(snapped[1].startSeconds).toBe(929.4);
+            expect(snapped[1].endSeconds).toBe(1052.47);
+
+            // Probe failures fall back gracefully
+            expect(snapped[2].startSeconds).toBe(1705.66);
+            expect(snapped[2].endSeconds).toBe(1820.0);
+        } finally {
+            warnSpy.mockRestore();
+        }
+    });
+
+    it("pickClosestSilenceMidpoint ignores gaps outside maxSnapSeconds", () => {
+        const silences = [
+            { startSeconds: 9, endSeconds: 9.4, midpointSeconds: 9.2, durationSeconds: 0.4 },
+            { startSeconds: 13.8, endSeconds: 14.2, midpointSeconds: 14.0, durationSeconds: 0.4 },
+        ];
+        expect(pickClosestSilenceMidpoint(10, silences, 2.0)).toBe(9.2);
+        expect(pickClosestSilenceMidpoint(10, [silences[1]], 2.0)).toBeUndefined();
     });
 });

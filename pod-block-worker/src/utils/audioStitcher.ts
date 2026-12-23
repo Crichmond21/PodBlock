@@ -124,6 +124,246 @@ function getFfmpegBinary(): string {
     return ffmpegStatic;
 }
 
+export interface SilenceSpan {
+    startSeconds: number;
+    endSeconds: number;
+    midpointSeconds: number;
+    durationSeconds: number;
+}
+
+/**
+ * Parses `ffmpeg -af silencedetect` stderr lines into absolute silence spans.
+ */
+export function parseFfmpegSilenceOutput(
+    stderr: string,
+    windowStartSeconds: number = 0
+): SilenceSpan[] {
+    const spans: SilenceSpan[] = [];
+    let pendingStart: number | null = null;
+
+    for (const line of stderr.split(/\r?\n/)) {
+        const startMatch = line.match(/silence_start:\s*([-+]?\d+(?:\.\d+)?)/);
+        if (startMatch) {
+            const val = Number(startMatch[1]);
+            if (Number.isFinite(val)) {
+                pendingStart = Math.max(0, windowStartSeconds + val);
+            }
+            continue;
+        }
+
+        const endMatch = line.match(
+            /silence_end:\s*([-+]?\d+(?:\.\d+)?)(?:\s*\|\s*silence_duration:\s*([-+]?\d+(?:\.\d+)?))?/
+        );
+        if (endMatch) {
+            const endSec = Math.max(0, windowStartSeconds + Number(endMatch[1]));
+            const parsedDur =
+                endMatch[2] !== undefined ? Number(endMatch[2]) : undefined;
+            const startSec =
+                pendingStart !== null
+                    ? pendingStart
+                    : parsedDur !== undefined
+                    ? Math.max(0, endSec - parsedDur)
+                    : endSec;
+            const durationSeconds = Number(
+                Math.max(0, parsedDur ?? endSec - startSec).toFixed(3)
+            );
+            if (Number.isFinite(endSec) && endSec > startSec) {
+                spans.push({
+                    startSeconds: Number(startSec.toFixed(3)),
+                    endSeconds: Number(endSec.toFixed(3)),
+                    midpointSeconds: Number(((startSec + endSec) / 2).toFixed(3)),
+                    durationSeconds,
+                });
+            }
+            pendingStart = null;
+        }
+    }
+
+    return spans;
+}
+
+/**
+ * Picks the silence midpoint closest to `edgeSeconds` within `maxSnapSeconds`.
+ */
+export function pickClosestSilenceMidpoint(
+    edgeSeconds: number,
+    silences: SilenceSpan[],
+    maxSnapSeconds: number
+): number | undefined {
+    let best: SilenceSpan | undefined;
+    let bestDist = Infinity;
+
+    for (const span of silences) {
+        const dist = Math.abs(span.midpointSeconds - edgeSeconds);
+        if (dist > maxSnapSeconds) continue;
+        if (
+            dist < bestDist - 1e-6 ||
+            (Math.abs(dist - bestDist) <= 1e-6 &&
+                best &&
+                span.durationSeconds > best.durationSeconds)
+        ) {
+            best = span;
+            bestDist = dist;
+        }
+    }
+
+    return best ? Number(best.midpointSeconds.toFixed(3)) : undefined;
+}
+
+/**
+ * Probes a short local window around `centerSeconds` using ffmpeg `silencedetect`
+ * so boundary snapping decodes only a few seconds instead of the full MP3.
+ */
+export async function detectSilenceNearTimestamp(
+    inputPath: string,
+    centerSeconds: number,
+    windowRadiusSeconds: number,
+    options: {
+        noiseThresholdDb?: number;
+        minSilenceDurationSeconds?: number;
+    } = {}
+): Promise<SilenceSpan[]> {
+    const ffmpegBin = getFfmpegBinary();
+    const noiseDb = options.noiseThresholdDb ?? -35;
+    const minDur = options.minSilenceDurationSeconds ?? 0.18;
+
+    const windowStart = Math.max(0, centerSeconds - windowRadiusSeconds);
+    const windowDuration = Math.max(
+        0.5,
+        centerSeconds + windowRadiusSeconds - windowStart
+    );
+
+    return new Promise((resolve, reject) => {
+        execFile(
+            ffmpegBin,
+            [
+                "-hide_banner",
+                "-ss",
+                windowStart.toFixed(3),
+                "-t",
+                windowDuration.toFixed(3),
+                "-i",
+                inputPath,
+                "-af",
+                `silencedetect=n=${noiseDb}dB:d=${minDur}`,
+                "-f",
+                "null",
+                "-",
+            ],
+            { maxBuffer: 2 * 1024 * 1024, timeout: 10_000 },
+            (error, _stdout, stderr) => {
+                if (error && !stderr?.includes("Output #0")) {
+                    reject(
+                        new Error(
+                            `ffmpeg silencedetect failed: ${stderr || error.message}`
+                        )
+                    );
+                    return;
+                }
+                resolve(parseFfmpegSilenceOutput(stderr ?? "", windowStart));
+            }
+        );
+    });
+}
+
+export interface SnapAdIntervalsOptions {
+    maxSnapSeconds?: number;
+    noiseThresholdDb?: number;
+    minSilenceDurationSeconds?: number;
+    minConfidence?: "high" | "medium" | "low";
+    detectSilenceFn?: (
+        inputPath: string,
+        centerSeconds: number,
+        windowRadiusSeconds: number
+    ) => Promise<SilenceSpan[]>;
+}
+
+/**
+ * Refines LLM/Whisper ad boundaries by snapping non-zero start/end edges to the
+ * nearest quiet pause midpoint detected in the actual audio stream (`±maxSnapSeconds`).
+ * Falls back cleanly to original timestamps if silence detection finds no pause or fails.
+ */
+export async function snapAdIntervalsToSilence(
+    inputPath: string,
+    totalDurationSeconds: number,
+    adIntervals: AdInterval[],
+    options: SnapAdIntervalsOptions = {}
+): Promise<AdInterval[]> {
+    const maxSnapSeconds = options.maxSnapSeconds ?? 2.0;
+    const minConfidence = options.minConfidence ?? "low";
+    const minRank = CONFIDENCE_RANK[minConfidence];
+    const probeRadius = maxSnapSeconds + 0.75;
+    const detectFn =
+        options.detectSilenceFn ??
+        ((file, center, radius) =>
+            detectSilenceNearTimestamp(file, center, radius, {
+                noiseThresholdDb: options.noiseThresholdDb,
+                minSilenceDurationSeconds: options.minSilenceDurationSeconds,
+            }));
+
+    const snapped: AdInterval[] = [];
+
+    for (const ad of adIntervals) {
+        if (CONFIDENCE_RANK[ad.confidence] < minRank) {
+            snapped.push(ad);
+            continue;
+        }
+
+        let startSeconds = ad.startSeconds;
+        let endSeconds = ad.endSeconds;
+
+        if (startSeconds > 0.25) {
+            try {
+                const silences = await detectFn(inputPath, startSeconds, probeRadius);
+                const candidate = pickClosestSilenceMidpoint(
+                    startSeconds,
+                    silences,
+                    maxSnapSeconds
+                );
+                if (candidate !== undefined && candidate < endSeconds - 0.5) {
+                    startSeconds = candidate;
+                }
+            } catch (err) {
+                console.warn(
+                    `Silence snap failed near start=${startSeconds}s; keeping original boundary:`,
+                    err instanceof Error ? err.message : err
+                );
+            }
+        }
+
+        if (endSeconds < totalDurationSeconds - 0.5) {
+            try {
+                const silences = await detectFn(inputPath, endSeconds, probeRadius);
+                const candidate = pickClosestSilenceMidpoint(
+                    endSeconds,
+                    silences,
+                    maxSnapSeconds
+                );
+                if (
+                    candidate !== undefined &&
+                    candidate > startSeconds + 0.5 &&
+                    candidate <= totalDurationSeconds
+                ) {
+                    endSeconds = candidate;
+                }
+            } catch (err) {
+                console.warn(
+                    `Silence snap failed near end=${endSeconds}s; keeping original boundary:`,
+                    err instanceof Error ? err.message : err
+                );
+            }
+        }
+
+        snapped.push({
+            ...ad,
+            startSeconds,
+            endSeconds,
+        });
+    }
+
+    return snapped;
+}
+
 /**
  * Probes an audio file's duration in seconds using ffmpeg-static without decoding the file.
  */

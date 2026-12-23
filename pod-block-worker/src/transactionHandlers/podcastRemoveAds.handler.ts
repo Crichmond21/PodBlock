@@ -13,6 +13,7 @@ import {
 import {
     computeKeepSegments,
     probeAudioDurationSeconds,
+    snapAdIntervalsToSilence,
     stitchCleanAudio,
 } from "../utils/audioStitcher";
 import { DynamoDBHandler } from "../utils/dynamoDBHandler";
@@ -126,8 +127,15 @@ export const removeEpisodeAds = async (
                 | "low"
                 | undefined) ?? "low";
 
+        const snappedIntervals = await snapAdIntervalsToSilence(
+            tempInputPath,
+            originalDurationSeconds,
+            adIntervals,
+            { minConfidence }
+        );
+
         const { keepSegments, keptDurationSeconds, removedDurationSeconds } =
-            computeKeepSegments(originalDurationSeconds, adIntervals, {
+            computeKeepSegments(originalDurationSeconds, snappedIntervals, {
                 minConfidence,
             });
 
