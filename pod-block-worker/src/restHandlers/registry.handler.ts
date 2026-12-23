@@ -244,6 +244,36 @@ export const SearchPodcastsHandler: apiCallHandler = {
     },
 };
 
+export async function fetchAndParsePodcastFeed(
+    rssUrl: string,
+    limit: number = 15
+): Promise<ParsedPodcastFeed> {
+    const clampedLimit = Math.max(1, Math.min(MAX_FEED_LIMIT, limit));
+    const cachedFeed = getCached(feedCache, rssUrl);
+    if (cachedFeed) {
+        return {
+            ...cachedFeed,
+            episodes: cachedFeed.episodes.slice(0, clampedLimit),
+        };
+    }
+
+    const xml = await safeFetchText(rssUrl, {
+        timeoutMs: 12_000,
+        maxBytes: 25 * 1024 * 1024,
+        headers: {
+            Accept: "application/rss+xml, application/xml, text/xml, */*",
+            "User-Agent": "PodBlock/1.0",
+        },
+    });
+
+    const fullFeed = parseRssFeedXml(xml, rssUrl, MAX_FEED_LIMIT);
+    setCached(feedCache, rssUrl, fullFeed);
+    return {
+        ...fullFeed,
+        episodes: fullFeed.episodes.slice(0, clampedLimit),
+    };
+}
+
 export const FetchPodcastFeedHandler: apiCallHandler = {
     path: "/podcasts/feed",
     method: "GET",
@@ -255,50 +285,14 @@ export const FetchPodcastFeedHandler: apiCallHandler = {
             }
 
             const limit = parseLimit(ctx.queryParams?.limit, 15, MAX_FEED_LIMIT);
-
-            const cachedFeed = getCached(feedCache, rssUrl);
-            if (cachedFeed) {
-                return jsonResponse(
-                    200,
-                    {
-                        ...cachedFeed,
-                        episodes: cachedFeed.episodes.slice(0, limit),
-                    },
-                    { "Cache-Control": "private, max-age=60" }
-                );
-            }
-
-            let xml: string;
-            try {
-                xml = await safeFetchText(rssUrl, {
-                    timeoutMs: 12_000,
-                    maxBytes: 25 * 1024 * 1024,
-                    headers: {
-                        Accept: "application/rss+xml, application/xml, text/xml, */*",
-                        "User-Agent": "PodBlock/1.0",
-                    },
-                });
-            } catch (fetchErr) {
-                return jsonResponse(400, {
-                    message:
-                        fetchErr instanceof Error
-                            ? fetchErr.message
-                            : "Failed to fetch RSS URL",
-                });
-            }
-
-            const fullFeed = parseRssFeedXml(xml, rssUrl, MAX_FEED_LIMIT);
-            setCached(feedCache, rssUrl, fullFeed);
+            const feed = await fetchAndParsePodcastFeed(rssUrl, limit);
             return jsonResponse(
                 200,
-                {
-                    ...fullFeed,
-                    episodes: fullFeed.episodes.slice(0, limit),
-                },
+                feed,
                 { "Cache-Control": "private, max-age=60" }
             );
         } catch (error) {
-            console.error("Error parsing podcast RSS feed:", error);
+            console.warn("Failed to load podcast RSS feed:", ctx.queryParams?.rssUrl, error);
             return jsonResponse(400, {
                 message:
                     error instanceof Error

@@ -54,6 +54,11 @@ functions:
             name: cognitoJwt
       - httpApi:
           method: get
+          path: /me/feed
+          authorizer:
+            name: cognitoJwt
+      - httpApi:
+          method: get
           path: /me/podcasts
           authorizer:
             name: cognitoJwt
@@ -133,7 +138,7 @@ functions:
       - sqs:
           arn: "arn:aws:sqs:us-east-1:${aws:accountId}:pod-block-podcast-queue"
           batchSize: 1
-          maximumConcurrency: 5
+          maximumConcurrency: 3
           functionResponseType: ReportBatchItemFailures
 
 resources:

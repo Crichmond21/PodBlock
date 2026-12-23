@@ -113,6 +113,29 @@ async function loadAdIntervalsFromS3(
     }
 }
 
+export async function listEpisodesForPodcast(
+    podcastId: string,
+    limit: number = 50,
+    statusFilter?: string
+) {
+    const result = await episodeDb.query({
+        indexName: "by-podcast-date",
+        keyConditionExpression: "podcast_id = :pid",
+        expressionAttributeValues: {
+            ":pid": podcastId,
+            ...(statusFilter ? { ":st": statusFilter } : {}),
+        },
+        ...(statusFilter
+            ? {
+                  filterExpression: "extraction_status = :st",
+              }
+            : {}),
+        scanIndexForward: false,
+        limit,
+    });
+    return result.items.map(toEpisodeSummary);
+}
+
 export const ListPodcastEpisodesHandler: apiCallHandler = {
     path: "/podcasts/{podcastId}/episodes",
     method: "GET",
@@ -125,26 +148,13 @@ export const ListPodcastEpisodesHandler: apiCallHandler = {
 
             const statusFilter = ctx.queryParams?.status;
             const limit = parseLimit(ctx.queryParams?.limit, 50, 100);
-
-            const result = await episodeDb.query({
-                indexName: "by-podcast-date",
-                keyConditionExpression: "podcast_id = :pid",
-                expressionAttributeValues: {
-                    ":pid": podcastId,
-                    ...(statusFilter ? { ":st": statusFilter } : {}),
-                },
-                ...(statusFilter
-                    ? {
-                          filterExpression: "extraction_status = :st",
-                      }
-                    : {}),
-                scanIndexForward: false,
+            const items = await listEpisodesForPodcast(
+                podcastId,
                 limit,
-            });
+                statusFilter
+            );
 
-            return jsonResponse(200, {
-                items: result.items.map(toEpisodeSummary),
-            });
+            return jsonResponse(200, { items });
         } catch (error) {
             console.error("Error listing podcast episodes:", error);
             return jsonResponse(500, { message: "Internal Server Error" });

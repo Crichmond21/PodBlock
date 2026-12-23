@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
-  fetchPodcastFeed,
-  listMyPodcasts,
+  getMyFeed,
   listPodcastEpisodes,
   processEpisode,
 } from "../api/client";
@@ -19,7 +18,6 @@ import {
   formatRelativeDate,
   stripHtml,
 } from "../utils/format";
-import { computeEpisodeId } from "../utils/hash";
 import {
   getAutoQueuedIdsForToday,
   getCachedFeedItems,
@@ -49,14 +47,6 @@ const POLL_INTERVAL_MS = 12_000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function sortByPublishedDesc(items: FeedEpisodeItem[]): FeedEpisodeItem[] {
-  return items.sort((a, b) => {
-    const aTime = Date.parse(a.date_published);
-    const bTime = Date.parse(b.date_published);
-    return (Number.isNaN(bTime) ? 0 : bTime) - (Number.isNaN(aTime) ? 0 : aTime);
-  });
 }
 
 function formatProcessingLabel(record: EpisodeSummary): string {
@@ -217,121 +207,18 @@ export function EpisodeFeed({
       setWarnings([]);
 
       try {
-        const podcasts = await listMyPodcasts(50);
-        if (!mountedRef.current || loadGenRef.current !== gen) return;
-        setSubscriptions(podcasts);
-        saveCachedSubscriptions(userId, podcasts);
-
-        if (podcasts.length === 0) {
-          setItems([]);
-          saveCachedFeedItems(userId, []);
-          return;
-        }
-
-        const activePodcastIdSet = new Set(podcasts.map((p) => p.podcast_id));
-        const perShowMap = new Map<string, FeedEpisodeItem[]>();
-        const feedWarnings: string[] = [];
-
-        const commitMergedItems = () => {
-          const deduped = new Map<string, FeedEpisodeItem>();
-          for (const showItems of perShowMap.values()) {
-            for (const item of showItems) {
-              if (!deduped.has(item.episode_id)) {
-                deduped.set(item.episode_id, item);
-              }
-            }
-          }
-          const sorted = sortByPublishedDesc(Array.from(deduped.values()));
-
-          setItems((prev) => {
-            // Keep cached items for shows still loading on background sync unless every show resolved
-            if (perShowMap.size < podcasts.length && prev.length > 0) {
-              const merged = new Map<string, FeedEpisodeItem>();
-              for (const item of sorted) merged.set(item.episode_id, item);
-              for (const oldItem of prev) {
-                if (
-                  activePodcastIdSet.has(oldItem.podcast_id) &&
-                  !perShowMap.has(oldItem.podcast_id) &&
-                  !merged.has(oldItem.episode_id)
-                ) {
-                  merged.set(oldItem.episode_id, oldItem);
-                }
-              }
-              return sortByPublishedDesc(Array.from(merged.values()));
-            }
-            return sorted;
-          });
-          setLoading(false);
-          return sorted;
-        };
-
-        await Promise.all(
-          podcasts.map(async (podcast): Promise<void> => {
-            const [rssRes, recordsRes] = await Promise.allSettled([
-              fetchPodcastFeed(podcast.rss_url, 10),
-              listPodcastEpisodes(podcast.podcast_id, 50),
-            ]);
-
-            if (!mountedRef.current || loadGenRef.current !== gen) return;
-
-            if (rssRes.status === "rejected") {
-              feedWarnings.push(`Could not load RSS feed for ${podcast.title}`);
-              perShowMap.set(podcast.podcast_id, []);
-              setWarnings([...feedWarnings]);
-              return;
-            }
-
-            const records =
-              recordsRes.status === "fulfilled" ? recordsRes.value : [];
-            const recordByRawGuid = new Map<string, EpisodeSummary>();
-            const recordById = new Map<string, EpisodeSummary>();
-            for (const rec of records) {
-              recordByRawGuid.set(rec.raw_guid, rec);
-              recordById.set(rec.episode_id, rec);
-            }
-
-            const rssEpisodes = rssRes.value.episodes;
-            const merged = await Promise.all(
-              rssEpisodes.map(async (ep): Promise<FeedEpisodeItem> => {
-                const deterministicId = await computeEpisodeId(
-                  podcast.podcast_id,
-                  ep.raw_guid
-                );
-                const matched =
-                  recordByRawGuid.get(ep.raw_guid) ??
-                  recordById.get(deterministicId) ??
-                  null;
-
-                return {
-                  episode_id: matched?.episode_id ?? deterministicId,
-                  raw_guid: ep.raw_guid,
-                  podcast_id: podcast.podcast_id,
-                  podcast_title: podcast.title,
-                  podcast_image_url: podcast.image_url,
-                  title: ep.title,
-                  description: ep.description,
-                  date_published: ep.date_published,
-                  mp3_rss_link: ep.mp3_rss_link,
-                  record: matched,
-                };
-              })
-            );
-
-            if (!mountedRef.current || loadGenRef.current !== gen) return;
-            perShowMap.set(podcast.podcast_id, merged);
-            commitMergedItems();
-          })
-        );
-
+        const res = await getMyFeed(10);
         if (!mountedRef.current || loadGenRef.current !== gen) return;
 
-        const finalSorted = commitMergedItems();
-        setWarnings(feedWarnings);
-        saveCachedFeedItems(userId, finalSorted);
+        setSubscriptions(res.subscriptions);
+        saveCachedSubscriptions(userId, res.subscriptions);
+        setItems(res.items);
+        saveCachedFeedItems(userId, res.items);
+        setWarnings(res.warnings);
 
-        if (!autoQueueRanRef.current) {
+        if (!autoQueueRanRef.current && res.items.length > 0) {
           autoQueueRanRef.current = true;
-          void runAutoQueue(finalSorted);
+          void runAutoQueue(res.items);
         }
       } catch (err) {
         if (!mountedRef.current || loadGenRef.current !== gen) return;

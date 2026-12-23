@@ -4,6 +4,7 @@ import {
   EpisodeAudioResponse,
   EpisodeDetail,
   EpisodeSummary,
+  FeedEpisodeItem,
   MeResponse,
   PodcastFeedPreview,
   PodcastSearchResult,
@@ -53,6 +54,10 @@ export async function apiFetch<T>(
     throw new ApiError(401, "Session expired. Please sign in again.");
   }
 
+  const isIdempotentGet =
+    !options.method || options.method.toUpperCase() === "GET";
+  const maxTransientRetries = isIdempotentGet ? 2 : 0;
+
   const doRequest = (bearer: string) => {
     const headers = new Headers(options.headers);
     headers.set("Authorization", `Bearer ${bearer}`);
@@ -65,7 +70,36 @@ export async function apiFetch<T>(
     });
   };
 
-  let res = await doRequest(token);
+  let res: Response | null = null;
+  let lastFetchErr: unknown = null;
+  for (let attempt = 0; attempt <= maxTransientRetries; attempt++) {
+    try {
+      res = await doRequest(token);
+      if (
+        attempt < maxTransientRetries &&
+        (res.status === 429 || res.status >= 500)
+      ) {
+        const delayMs = 250 * (attempt + 1) + Math.floor(Math.random() * 200);
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      break;
+    } catch (err) {
+      lastFetchErr = err;
+      if (attempt < maxTransientRetries) {
+        const delayMs = 250 * (attempt + 1) + Math.floor(Math.random() * 200);
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (!res) {
+    throw lastFetchErr instanceof Error
+      ? lastFetchErr
+      : new ApiError(502, "Network request failed.");
+  }
 
   if (res.status === 401) {
     const refreshedToken = await getValidIdToken(true);
@@ -152,6 +186,25 @@ function normalizeRssEpisode(raw: Record<string, unknown>): RssFeedEpisode | nul
 
 export function getMe(): Promise<MeResponse> {
   return apiFetch<MeResponse>("/me");
+}
+
+export interface MyFeedResponse {
+  subscriptions: SavedPodcast[];
+  items: FeedEpisodeItem[];
+  warnings: string[];
+}
+
+export async function getMyFeed(
+  episodesPerPodcast = 10
+): Promise<MyFeedResponse> {
+  const res = await apiFetch<Partial<MyFeedResponse>>(
+    `/me/feed?episodesPerPodcast=${episodesPerPodcast}`
+  );
+  return {
+    subscriptions: Array.isArray(res.subscriptions) ? res.subscriptions : [],
+    items: Array.isArray(res.items) ? res.items : [],
+    warnings: Array.isArray(res.warnings) ? res.warnings : [],
+  };
 }
 
 export async function listMyPodcasts(limit = 50): Promise<SavedPodcast[]> {

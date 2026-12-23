@@ -14,6 +14,7 @@ import {
 import {
     DeleteMyPodcastHandler,
     GetMeHandler,
+    GetMyFeedHandler,
     ListMyPodcastsHandler,
     SaveMyPodcastHandler,
 } from "../restHandlers/me.handler";
@@ -31,6 +32,7 @@ function getRestHandler(): RestHandler {
         apiRestHandler = new RestHandler();
 
         apiRestHandler.register(GetMeHandler);
+        apiRestHandler.register(GetMyFeedHandler);
         apiRestHandler.register(ListMyPodcastsHandler);
         apiRestHandler.register(SaveMyPodcastHandler);
         apiRestHandler.register(DeleteMyPodcastHandler);
