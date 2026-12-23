@@ -820,7 +820,7 @@ function buildIntervalRefinementPrompt(
               "Host-read ads VERY OFTEN begin with a 15–45 second personal story, thematic contrast setup, anecdote, teaser question, or transition BEFORE the sponsor or URL is named (e.g. 'We talk a lot on the show about [topic]... but when [event], it hit me...', 'Everybody's got that one person they can never shop for...', 'Here's something that never made sense to me about regular car insurance...', 'If you're listing a car on...', 'Folks taking a break...').",
               "Rules for returning the refined `ad_intervals` array (containing this advertisement cleanly):",
               "1. Walk BACKWARD line by line before the confirmed sponsor pitch to find the EXACT FIRST sentence where the previous episode topic finishes (often signaled by a short wrap-up reaction like 'Crazy. Yikes.', 'Yeah.', 'Anyway.') and the host begins this ad's opening hook, thematic contrast setup, story, or transition. ALWAYS include the entire setup monologue even when it references show topics/cars/jokes as a lead-in contrast before naming the sponsor (for instance, 'We talk a lot on the show about protecting our cars... but when X happened, it hit me — the thing I need to look after isn't just in the garage').",
-              "2. Walk FORWARD to the exact closing sentence of this ad (URL, promo code, 'terms and conditions apply', 'thanks for supporting...') right BEFORE episode content or another separate topic begins.",
+              "2. Walk FORWARD to the exact closing sentence of this ad (URL, promo code, 'terms and conditions apply', 'thanks for supporting...') right BEFORE episode content begins. If a second paid sponsor read begins immediately back-to-back with no episode conversation in between, extend through (or emit) that second sponsor read too until episode conversation resumes.",
               "3. First verify this zoomed window is genuinely a paid ad or external promotion. Return an EMPTY `ad_intervals` array [] if it is a FALSE POSITIVE—for example: hosts sharing an editorial email asking listeners to write in or lend a vehicle for review (e.g. 'Sean at carsandbids.com, send us a note, we'll come review your pickup truck'), hosts joking that Q&A is 'brought to you by [co-host] personally', brief passing mentions of their own site during Q&A, or if no real product/service sponsor is actually pitched.",
               "4. If the confirmed item includes normal episode discussion or a joke transition right after a genuine sponsor pitch, STOP `endSegmentId` immediately after the genuine sponsor pitch.",
               "5. IMPORTANT — Do NOT swallow prior episode discussion! Multi-host conversation still debating the previous news story, car review, travel, or Q&A belongs to the episode. Start `startSegmentId` cleanly at the very first sentence of the ad's own transition, hook, or thematic setup monologue after the prior topic wraps up.",
@@ -860,7 +860,7 @@ async function refineSingleIntervalBoundaries(
     maxAttempts: number
 ): Promise<{ intervals: AdInterval[]; usage: AdExtractionUsage }> {
     const sliceStart = Math.max(0, interval.startSeconds - 45);
-    const sliceEnd = interval.endSeconds + 25;
+    const sliceEnd = interval.endSeconds + 80;
     const windowSegments = orderedSegments.filter(
         (s) => s.end >= sliceStart && s.start <= sliceEnd
     );
