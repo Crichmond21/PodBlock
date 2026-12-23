@@ -1,4 +1,9 @@
-import { S3Client, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3"
+import {
+    S3Client,
+    GetObjectCommand,
+    PutObjectCommand,
+    DeleteObjectsCommand
+} from "@aws-sdk/client-s3"
 import { SQSClient, SendMessageCommand } from "@aws-sdk/client-sqs"
 import { SQSRecord } from "aws-lambda"
 import { DynamoDBHandler } from "../utils/dynamoDBHandler"
@@ -15,6 +20,8 @@ import { Readable } from "stream"
 const s3Client = new S3Client({});
 const sqsClient = new SQSClient({});
 const episodeDb = new DynamoDBHandler(Episode, "PodBlock-Episode");
+const ASSETS_BUCKET = "pod-block-transcription-assets";
+const MAX_S3_DELETE_BATCH = 1000;
 
 // Define the event schema for merge transcription
 const MergeTranscriptionSchema = z.object({
@@ -38,6 +45,75 @@ export interface MergeTranscriptionOutput {
     finalTranscriptionKey: string;
     transcriptionPreview: string;
     totalChunks: number;
+    deletedChunksCount?: number;
+}
+
+export interface MergeTranscribeDeps {
+    s3Client?: Pick<S3Client, "send">;
+    sqsClient?: Pick<SQSClient, "send">;
+    episodeDb?: Pick<DynamoDBHandler<typeof Episode>, "updateFields">;
+    queueUrl?: string;
+}
+
+/**
+ * Collects unique S3 keys for intermediate WAV chunks belonging to an episode.
+ */
+export function collectIntermediateChunkWavKeys(
+    s3KeyPrefix: string,
+    chunks: MergeTranscriptionInput["chunks"],
+    totalChunks: number
+): string[] {
+    const keys = new Set<string>();
+    for (const chunk of chunks) {
+        if (chunk.s3Key && chunk.s3Key.endsWith(".wav")) {
+            keys.add(chunk.s3Key);
+        }
+    }
+    if (keys.size === 0 && totalChunks > 0) {
+        for (let i = 0; i < totalChunks; i++) {
+            keys.add(`${s3KeyPrefix}/chunks/chunk_${i}.wav`);
+        }
+    }
+    return Array.from(keys);
+}
+
+/**
+ * Deletes intermediate WAV chunk objects from S3 in batches of up to 1,000.
+ * Best-effort: logs warnings on partial or request errors without throwing.
+ */
+export async function cleanupIntermediateChunks(
+    s3: Pick<S3Client, "send">,
+    bucket: string,
+    keys: string[],
+    episodeId: string
+): Promise<number> {
+    if (keys.length === 0) {
+        return 0;
+    }
+
+    let deletedCount = 0;
+    for (let i = 0; i < keys.length; i += MAX_S3_DELETE_BATCH) {
+        const batch = keys.slice(i, i + MAX_S3_DELETE_BATCH);
+        const response = await s3.send(
+            new DeleteObjectsCommand({
+                Bucket: bucket,
+                Delete: {
+                    Objects: batch.map((Key) => ({ Key })),
+                    Quiet: true,
+                },
+            })
+        );
+        const errorCount = response.Errors?.length ?? 0;
+        if (errorCount > 0) {
+            console.warn(
+                `[${episodeId}] Failed to delete ${errorCount}/${batch.length} intermediate chunk(s):`,
+                response.Errors
+            );
+        }
+        deletedCount += Math.max(0, batch.length - errorCount);
+    }
+
+    return deletedCount;
 }
 
 /**
@@ -45,9 +121,13 @@ export interface MergeTranscriptionOutput {
  * Triggered via SQS event "Podcast:MergeTranscription"
  */
 export const mergeChunkTranscriptions = async (
-    input: MergeTranscriptionInput
+    input: MergeTranscriptionInput,
+    deps: MergeTranscribeDeps = {}
 ): Promise<MergeTranscriptionOutput> => {
     const { episodeId, podcastId, s3KeyPrefix, chunks, totalChunks } = input;
+    const s3 = deps.s3Client ?? s3Client;
+    const sqs = deps.sqsClient ?? sqsClient;
+    const db = deps.episodeDb ?? episodeDb;
 
     try {
         console.log(`[${episodeId}] Starting merge transcription for ${totalChunks} chunks`);
@@ -68,9 +148,9 @@ export const mergeChunkTranscriptions = async (
             
             console.log(`[${episodeId}] Fetching chunk ${i} transcription from S3`);
             
-            const getObjectResponse = await s3Client.send(
+            const getObjectResponse = await s3.send(
                 new GetObjectCommand({
-                    Bucket: "pod-block-transcription-assets",
+                    Bucket: ASSETS_BUCKET,
                     Key: chunkTranscriptionKey
                 })
             );
@@ -108,9 +188,9 @@ export const mergeChunkTranscriptions = async (
 
         console.log(`[${episodeId}] Uploading final transcription to S3: ${finalTranscriptionKey}`);
         
-        await s3Client.send(
+        await s3.send(
             new PutObjectCommand({
-                Bucket: "pod-block-transcription-assets",
+                Bucket: ASSETS_BUCKET,
                 Key: finalTranscriptionKey,
                 Body: finalTranscriptionText,
                 ContentType: "application/json"
@@ -119,9 +199,9 @@ export const mergeChunkTranscriptions = async (
 
         // Also upload as plain text for easy reading
         const textTranscriptionKey = `${s3KeyPrefix}/transcription.txt`;
-        await s3Client.send(
+        await s3.send(
             new PutObjectCommand({
-                Bucket: "pod-block-transcription-assets",
+                Bucket: ASSETS_BUCKET,
                 Key: textTranscriptionKey,
                 Body: mergedTranscription.text,
                 ContentType: "text/plain"
@@ -133,7 +213,7 @@ export const mergeChunkTranscriptions = async (
         // Step 4: Update Episode in DynamoDB with completion status
         console.log(`[${episodeId}] Updating DynamoDB with completion status`);
         const now = new Date().toISOString();
-        await episodeDb.updateFields(
+        await db.updateFields(
             { episode_guid: episodeId },
             {
                 extraction_status: transactionStatus.Succeess,
@@ -145,13 +225,13 @@ export const mergeChunkTranscriptions = async (
         );
 
         // Step 5: Dispatch Podcast:ExtractAds to identify ad intervals
-        const queueUrl = process.env.QUEUE_URL;
+        const queueUrl = deps.queueUrl ?? process.env.QUEUE_URL;
         if (!queueUrl) {
             throw new Error("QUEUE_URL environment variable not set");
         }
 
         console.log(`[${episodeId}] Dispatching Podcast:ExtractAds`);
-        await sqsClient.send(
+        await sqs.send(
             new SendMessageCommand({
                 QueueUrl: queueUrl,
                 MessageBody: JSON.stringify({
@@ -172,6 +252,26 @@ export const mergeChunkTranscriptions = async (
             })
         );
 
+        // Step 6: Best-effort cleanup of intermediate WAV chunks (~60% S3 footprint reduction)
+        let deletedChunksCount = 0;
+        const chunkWavKeys = collectIntermediateChunkWavKeys(s3KeyPrefix, chunks, totalChunks);
+        try {
+            deletedChunksCount = await cleanupIntermediateChunks(
+                s3,
+                ASSETS_BUCKET,
+                chunkWavKeys,
+                episodeId
+            );
+            console.log(
+                `[${episodeId}] Cleaned up ${deletedChunksCount}/${chunkWavKeys.length} intermediate WAV chunk(s) from S3`
+            );
+        } catch (cleanupError) {
+            console.warn(
+                `[${episodeId}] Failed to clean up intermediate WAV chunks (lifecycle rule will expire them):`,
+                cleanupError
+            );
+        }
+
         const preview = mergedTranscription.text.substring(0, 200);
         console.log(`[${episodeId}] Merge transcription completed successfully`);
 
@@ -181,7 +281,8 @@ export const mergeChunkTranscriptions = async (
             s3KeyPrefix,
             finalTranscriptionKey,
             transcriptionPreview: preview,
-            totalChunks
+            totalChunks,
+            deletedChunksCount
         };
 
     } catch (error) {
@@ -189,7 +290,7 @@ export const mergeChunkTranscriptions = async (
         
         // Update Episode with error status
         try {
-            await episodeDb.updateFields(
+            await db.updateFields(
                 { episode_guid: episodeId },
                 {
                     extraction_status: transactionStatus.Error,

@@ -14,14 +14,14 @@ echo ""
 echo "=========================================="
 echo "Building consumer service..."
 echo "=========================================="
-"${SCRIPT_DIR}/build-and-push.sh" "consumer" "Dockerfile.consumer" "pod-block-consumer" "${IMAGE_TAG}"
+"${SCRIPT_DIR}/build-and-push.sh" "consumer" "Dockerfile.consumer" "pod-block-consumer" "${IMAGE_TAG}" "linux/arm64"
 echo ""
 
 # Build API service
 echo "=========================================="
 echo "Building api service..."
 echo "=========================================="
-"${SCRIPT_DIR}/build-and-push.sh" "api" "Dockerfile.podcast_data" "pod-block-podcast-data" "${IMAGE_TAG}"
+"${SCRIPT_DIR}/build-and-push.sh" "api" "Dockerfile.podcast_data" "pod-block-podcast-data" "${IMAGE_TAG}" "linux/amd64"
 echo ""
 
 echo "=========================================="

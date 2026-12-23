@@ -20,7 +20,59 @@ const s3Client = new S3Client({});
 const sqsClient = new SQSClient({});
 const episodeDb = new DynamoDBHandler(Episode, "PodBlock-Episode");
 
-function resolveWhisperBinaryAndModel(): { binPath: string; modelPath: string } | null {
+const ASSETS_BUCKET = "pod-block-transcription-assets";
+
+export const DEFAULT_WHISPER_BEAM_SIZE = 1;
+export const DEFAULT_WHISPER_BEST_OF = 1;
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+    if (!raw) return fallback;
+    const parsed = Number.parseInt(raw.trim(), 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export interface WhisperCliArgsOptions {
+    beamSize?: number;
+    bestOf?: number;
+    language?: string;
+}
+
+/**
+ * Builds whisper-cli arguments with anti-loop context suppression (`-mc 0 -sns`)
+ * and greedy decoding (`-bs 1 -bo 1`) by default for fast CPU transcription.
+ */
+export function buildWhisperCliArgs(
+    modelPath: string,
+    wavPath: string,
+    options: WhisperCliArgsOptions = {}
+): string[] {
+    const beamSize =
+        options.beamSize ??
+        parsePositiveInt(process.env.WHISPER_BEAM_SIZE, DEFAULT_WHISPER_BEAM_SIZE);
+    const bestOf =
+        options.bestOf ??
+        parsePositiveInt(process.env.WHISPER_BEST_OF, DEFAULT_WHISPER_BEST_OF);
+    const language = options.language ?? "en";
+
+    return [
+        "-mc",
+        "0",
+        "-sns",
+        "-bs",
+        String(beamSize),
+        "-bo",
+        String(bestOf),
+        "-l",
+        language,
+        "-oj",
+        "-m",
+        modelPath,
+        "-f",
+        wavPath,
+    ];
+}
+
+export function resolveWhisperBinaryAndModel(): { binPath: string; modelPath: string } | null {
     const cppDir = path.join(
         process.cwd(),
         "node_modules",
@@ -60,16 +112,55 @@ export interface ChunkTranscriptionOutput {
     transcriptionJson: NormalizedTranscription;
 }
 
+export interface ChunkTranscribeDeps {
+    s3Client?: Pick<S3Client, "send">;
+    sqsClient?: Pick<SQSClient, "send">;
+    episodeDb?: Pick<DynamoDBHandler<typeof Episode>, "recordCompletedChunk" | "updateFields">;
+    resolveWhisper?: () => { binPath: string; modelPath: string } | null;
+    runWhisperCli?: (binPath: string, args: string[]) => Promise<void>;
+    runNodeWhisper?: (wavPath: string) => Promise<unknown>;
+    tmpDir?: string;
+    queueUrl?: string;
+}
+
+function defaultRunWhisperCli(binPath: string, args: string[]): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+        execFile(
+            binPath,
+            args,
+            { maxBuffer: 10 * 1024 * 1024 },
+            (error, _stdout, stderr) => {
+                if (error) {
+                    reject(
+                        new Error(
+                            `whisper-cli failed: ${stderr || error.message}`
+                        )
+                    );
+                    return;
+                }
+                resolve();
+            }
+        );
+    });
+}
+
 /**
  * Transcribes a single WAV chunk
  * Triggered via SQS event "Podcast:ChunkTranscription"
  */
 export const transcribeChunk = async (
-    input: ChunkTranscriptionInput
+    input: ChunkTranscriptionInput,
+    deps: ChunkTranscribeDeps = {}
 ): Promise<ChunkTranscriptionOutput> => {
     const { episodeId, podcastId, chunkIndex, s3Key, totalChunks, durationSeconds } = input;
+    const s3 = deps.s3Client ?? s3Client;
+    const sqs = deps.sqsClient ?? sqsClient;
+    const db = deps.episodeDb ?? episodeDb;
+    const resolveWhisper = deps.resolveWhisper ?? resolveWhisperBinaryAndModel;
+    const runWhisperCli = deps.runWhisperCli ?? defaultRunWhisperCli;
+    const tmpDir = deps.tmpDir ?? "/tmp";
 
-    const tempWavPath = path.join("/tmp", `${episodeId}_chunk_${chunkIndex}.wav`);
+    const tempWavPath = path.join(tmpDir, `${episodeId}_chunk_${chunkIndex}.wav`);
     let transcriptionPath: string | null = null;
 
     try {
@@ -77,9 +168,9 @@ export const transcribeChunk = async (
 
         // Step 1: Download WAV chunk from S3
         console.log(`[${episodeId}:chunk${chunkIndex}] Downloading chunk from S3: ${s3Key}`);
-        const getObjectResponse = await s3Client.send(
+        const getObjectResponse = await s3.send(
             new GetObjectCommand({
-                Bucket: "pod-block-transcription-assets",
+                Bucket: ASSETS_BUCKET,
                 Key: s3Key
             })
         );
@@ -100,41 +191,20 @@ export const transcribeChunk = async (
         console.log(`[${episodeId}:chunk${chunkIndex}] Downloaded chunk: ${(wavBuffer.length / 1024 / 1024).toFixed(2)}MB`);
 
         // Step 2: Transcribe using whisper-cli with -mc 0 (disable cross-window text context so
-        // decoder repetition loops cannot cascade) and -sns (suppress non-speech tokens),
-        // falling back to nodewhisper if binary layout differs.
-        console.log(`[${episodeId}:chunk${chunkIndex}] Starting transcription with base.en model`);
-        const whisperBin = resolveWhisperBinaryAndModel();
+        // decoder repetition loops cannot cascade), -sns (suppress non-speech tokens), and
+        // greedy decoding (-bs 1 -bo 1 by default), falling back to nodewhisper if binary layout differs.
+        const whisperBin = resolveWhisper();
         if (whisperBin) {
-            await new Promise<void>((resolve, reject) => {
-                execFile(
-                    whisperBin.binPath,
-                    [
-                        "-mc",
-                        "0",
-                        "-sns",
-                        "-l",
-                        "en",
-                        "-oj",
-                        "-m",
-                        whisperBin.modelPath,
-                        "-f",
-                        tempWavPath,
-                    ],
-                    { maxBuffer: 10 * 1024 * 1024 },
-                    (error, _stdout, stderr) => {
-                        if (error) {
-                            reject(
-                                new Error(
-                                    `whisper-cli failed: ${stderr || error.message}`
-                                )
-                            );
-                            return;
-                        }
-                        resolve();
-                    }
-                );
-            });
+            const args = buildWhisperCliArgs(whisperBin.modelPath, tempWavPath);
+            console.log(
+                `[${episodeId}:chunk${chunkIndex}] Starting whisper-cli (${args.slice(0, 8).join(" ")})`
+            );
+            await runWhisperCli(whisperBin.binPath, args);
+        } else if (deps.runNodeWhisper) {
+            console.log(`[${episodeId}:chunk${chunkIndex}] Starting transcription via nodewhisper fallback`);
+            await deps.runNodeWhisper(tempWavPath);
         } else {
+            console.log(`[${episodeId}:chunk${chunkIndex}] Starting transcription with base.en model`);
             await nodewhisper(tempWavPath, {
                 modelName: "base.en",
                 removeWavFileAfterTranscription: false,
@@ -170,9 +240,9 @@ export const transcribeChunk = async (
         const transcriptionS3Key = `${podcastId}/${episodeId}/transcriptions/chunk_${chunkIndex}.json`;
         console.log(`[${episodeId}:chunk${chunkIndex}] Uploading transcription to S3: ${transcriptionS3Key}`);
         
-        await s3Client.send(
+        await s3.send(
             new PutObjectCommand({
-                Bucket: "pod-block-transcription-assets",
+                Bucket: ASSETS_BUCKET,
                 Key: transcriptionS3Key,
                 Body: JSON.stringify(transcriptionJson),
                 ContentType: "application/json",
@@ -181,7 +251,7 @@ export const transcribeChunk = async (
         );
 
         // Step 5: Atomically record chunk completion and dispatch merge once all chunks finish
-        const completion = await episodeDb.recordCompletedChunk(
+        const completion = await db.recordCompletedChunk(
             { episode_guid: episodeId },
             chunkIndex
         );
@@ -192,7 +262,7 @@ export const transcribeChunk = async (
             );
 
             if (completion.completedCount >= totalChunks) {
-                const queueUrl = process.env.QUEUE_URL;
+                const queueUrl = deps.queueUrl ?? process.env.QUEUE_URL;
                 if (!queueUrl) {
                     throw new Error("QUEUE_URL environment variable not set");
                 }
@@ -216,7 +286,7 @@ export const transcribeChunk = async (
                       }));
 
                 console.log(`[${episodeId}] All chunks completed; dispatching Podcast:MergeTranscription`);
-                await sqsClient.send(
+                await sqs.send(
                     new SendMessageCommand({
                         QueueUrl: queueUrl,
                         MessageBody: JSON.stringify({
@@ -252,7 +322,7 @@ export const transcribeChunk = async (
     } catch (error) {
         console.error(`[${episodeId}:chunk${chunkIndex}] Error transcribing chunk:`, error);
         try {
-            await episodeDb.updateFields(
+            await db.updateFields(
                 { episode_guid: episodeId },
                 { error_message: error instanceof Error ? error.message : String(error) }
             );
