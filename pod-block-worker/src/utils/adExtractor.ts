@@ -10,7 +10,7 @@ import {
     TranscriptionSegment,
 } from "./audioChunker";
 
-export const DEFAULT_AD_EXTRACTION_MODEL_ID = "google.gemma-3-27b-it";
+export const DEFAULT_AD_EXTRACTION_MODEL_ID = "us.amazon.nova-lite-v1:0";
 const TOOL_NAME = "record_ad_intervals";
 
 export interface TranscriptWindow {
@@ -59,7 +59,7 @@ const ModelAdSegmentIntervalSchema = z
             ])
             .default("unknown"),
         sponsor: z.string().optional(),
-        reason: z.string().min(1),
+        reason: z.string().min(1).default("Detected advertisement segment"),
     })
     .refine((v) => v.endSegmentId >= v.startSegmentId, {
         message: "endSegmentId must be greater than or equal to startSegmentId",

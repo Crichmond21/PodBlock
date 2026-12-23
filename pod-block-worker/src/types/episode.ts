@@ -23,7 +23,7 @@ export const AdIntervalSchema = z.object({
         "unknown"
     ]).default("unknown"),
     sponsor: z.string().optional(),
-    reason: z.string().min(1)
+    reason: z.string().min(1).default("Detected advertisement segment")
 }).refine((interval) => interval.endSeconds > interval.startSeconds, {
     message: "endSeconds must be greater than startSeconds"
 });

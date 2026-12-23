@@ -142,6 +142,46 @@ describe("adExtractor", () => {
         ]);
     });
 
+    it("defaults reason if model omits it while keeping valid segment IDs", async () => {
+        const mockClient = {
+            send: jest.fn().mockResolvedValue({
+                stopReason: "tool_use",
+                usage: { inputTokens: 300, outputTokens: 40 },
+                output: {
+                    message: {
+                        role: "assistant",
+                        content: [
+                            {
+                                toolUse: {
+                                    toolUseId: "tu-noreason",
+                                    name: "record_ad_intervals",
+                                    input: {
+                                        ad_intervals: [
+                                            {
+                                                startSegmentId: 1,
+                                                endSegmentId: 2,
+                                                confidence: "high",
+                                                adType: "host_read",
+                                                sponsor: "Acme VPN",
+                                            },
+                                        ],
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                },
+            }),
+        };
+
+        const result = await extractAdIntervals(sampleTranscription, {
+            client: mockClient as any,
+        });
+
+        expect(result.modelId).toBe("us.amazon.nova-lite-v1:0");
+        expect(result.ad_intervals[0].reason).toBe("Detected advertisement segment");
+    });
+
     it("retries with repair prompt when model returns invalid or out-of-window segment IDs", async () => {
         const mockClient = {
             send: jest
