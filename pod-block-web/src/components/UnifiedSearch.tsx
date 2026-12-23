@@ -90,6 +90,12 @@ export function UnifiedSearch({
     string | null
   >(null);
 
+  const [subscribedCatalog, setSubscribedCatalog] = useState<FeedEpisodeItem[]>(
+    []
+  );
+  const [indexingCatalog, setIndexingCatalog] = useState(false);
+  const indexedSubsKeyRef = useRef<string>("");
+
   const inputRef = useRef<HTMLInputElement | null>(null);
   const containerRef = useRef<HTMLElement | null>(null);
 
@@ -154,7 +160,7 @@ export function UnifiedSearch({
     (async () => {
       try {
         const [feed, records] = await Promise.all([
-          fetchPodcastFeed(selectedPodcast.rss_url, 25),
+          fetchPodcastFeed(selectedPodcast.rss_url, 50),
           listPodcastEpisodes(selectedPodcast.podcast_id, 50).catch(
             () => [] as EpisodeSummary[]
           ),
@@ -212,6 +218,77 @@ export function UnifiedSearch({
     };
   }, [feedItems, selectedPodcast]);
 
+  const subsCatalogKey = useMemo(
+    () =>
+      `${userId}:${subscriptions
+        .map((s) => s.podcast_id)
+        .sort()
+        .join(",")}`,
+    [subscriptions, userId]
+  );
+
+  useEffect(() => {
+    if (!active || subscriptions.length === 0) return;
+    if (indexedSubsKeyRef.current === subsCatalogKey) return;
+
+    let cancelled = false;
+    setIndexingCatalog(true);
+
+    (async () => {
+      try {
+        const perShow = await Promise.all(
+          subscriptions.map(async (sub) => {
+            try {
+              const [feed, records] = await Promise.all([
+                fetchPodcastFeed(sub.rss_url, 50),
+                listPodcastEpisodes(sub.podcast_id, 50).catch(
+                  () => [] as EpisodeSummary[]
+                ),
+              ]);
+              const recordById = new Map<string, EpisodeSummary>();
+              for (const rec of records) {
+                recordById.set(rec.episode_id, rec);
+              }
+              return await Promise.all(
+                feed.episodes.map(async (ep) => {
+                  const episodeId = await computeEpisodeId(
+                    sub.podcast_id,
+                    ep.raw_guid
+                  );
+                  return {
+                    episode_id: episodeId,
+                    raw_guid: ep.raw_guid,
+                    podcast_id: sub.podcast_id,
+                    podcast_title: sub.title,
+                    podcast_image_url: sub.image_url || feed.image_url || "",
+                    title: ep.title,
+                    description: ep.description,
+                    date_published: ep.date_published,
+                    mp3_rss_link: ep.mp3_rss_link,
+                    record: recordById.get(episodeId) ?? null,
+                  } satisfies FeedEpisodeItem;
+                })
+              );
+            } catch {
+              return [] as FeedEpisodeItem[];
+            }
+          })
+        );
+
+        if (!cancelled) {
+          indexedSubsKeyRef.current = subsCatalogKey;
+          setSubscribedCatalog(perShow.flat());
+        }
+      } finally {
+        if (!cancelled) setIndexingCatalog(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [active, subsCatalogKey, subscriptions]);
+
   const subscribedById = useMemo(() => {
     const map = new Map<string, SavedPodcast>();
     for (const sub of subscriptions) {
@@ -222,18 +299,33 @@ export function UnifiedSearch({
 
   const normalizedQuery = query.trim().toLowerCase();
 
+  const searchableSubscribedEpisodes = useMemo(() => {
+    const byId = new Map<string, FeedEpisodeItem>();
+    for (const item of subscribedCatalog) {
+      byId.set(item.episode_id, item);
+    }
+    for (const item of feedItems) {
+      byId.set(item.episode_id, item);
+    }
+    return Array.from(byId.values()).sort((a, b) => {
+      const aMs = Date.parse(a.date_published) || 0;
+      const bMs = Date.parse(b.date_published) || 0;
+      return bMs - aMs;
+    });
+  }, [feedItems, subscribedCatalog]);
+
   const matchingEpisodes = useMemo(() => {
     if (!normalizedQuery || isHttpUrl(normalizedQuery)) return [];
     const tokens = normalizedQuery.split(/\s+/).filter(Boolean);
-    return feedItems
+    return searchableSubscribedEpisodes
       .filter((item) => {
         const haystack = `${item.title} ${item.podcast_title} ${stripHtml(
           item.description
         )}`.toLowerCase();
         return tokens.every((tok) => haystack.includes(tok));
       })
-      .slice(0, 20);
-  }, [feedItems, normalizedQuery]);
+      .slice(0, 30);
+  }, [normalizedQuery, searchableSubscribedEpisodes]);
 
   const matchingPodcasts = useMemo<UnifiedSearchPodcastTarget[]>(() => {
     if (!normalizedQuery || isHttpUrl(normalizedQuery)) return [];
@@ -562,15 +654,20 @@ export function UnifiedSearch({
             </div>
           ) : normalizedQuery.length === 0 ? (
             <p className="muted detail-hint">
-              Search your recent episodes anytime, or type 3+ characters to find
-              podcasts.
+              Search episodes across your subscribed podcasts
+              {searchableSubscribedEpisodes.length > 0
+                ? ` (${searchableSubscribedEpisodes.length} loaded)`
+                : ""}
+              , or type 3+ characters to find podcasts.
+              {indexingCatalog ? " Loading older episodes..." : ""}
             </p>
           ) : (
             <div className="stack search-suggestions">
               {matchingEpisodes.length > 0 && (
                 <div className="stack">
                   <div className="search-group-title muted">
-                    Episodes ({matchingEpisodes.length})
+                    Subscribed Episodes ({matchingEpisodes.length}
+                    {indexingCatalog ? " · loading older..." : ""})
                   </div>
                   <div className="list">
                     {matchingEpisodes.map(renderEpisodeRow)}
