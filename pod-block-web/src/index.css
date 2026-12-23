@@ -1097,20 +1097,47 @@ select:focus {
   gap: 4px;
 }
 
-/* Sticky type-ahead podcast search */
-.search-section {
+/* Sticky unified podcast & episode search */
+.unified-search {
+  margin-bottom: 12px;
   scroll-margin-top: 8px;
 }
 
-.search-section-active {
+.unified-search-active {
   position: sticky;
   top: 8px;
   z-index: 15;
 }
 
-.search-suggestions {
-  max-height: 52vh;
-  overflow-y: auto;
+.search-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.search-input-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.search-panel {
   border-top: 1px solid var(--border);
-  padding-top: 6px;
+  padding-top: 10px;
+}
+
+.search-group-title {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.search-episode-row {
+  cursor: pointer;
+}
+
+.search-suggestions {
+  max-height: 58vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }

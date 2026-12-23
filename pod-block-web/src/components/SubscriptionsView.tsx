@@ -1,30 +1,32 @@
-import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, useEffect, useMemo, useState } from "react";
 import {
   fetchPodcastFeed,
   listMyPodcasts,
-  searchPodcasts,
   subscribePodcast,
   unsubscribePodcast,
 } from "../api/client";
-import {
-  PodcastFeedPreview,
-  PodcastSearchResult,
-  SavedPodcast,
-} from "../types";
+import { PodcastFeedPreview, SavedPodcast } from "../types";
 import { computeRssPodcastId, normalizeRssUrl } from "../utils/hash";
 import {
   getCachedSubscriptions,
   saveCachedSubscriptions,
 } from "../utils/storage";
+import { UnifiedSearchPodcastTarget } from "./UnifiedSearch";
 
 interface SubscriptionsViewProps {
   userId: string;
-  onSubscriptionsChanged?: () => void;
+  subscriptionsVersion: number;
+  onSubscriptionsSync?: (subs: SavedPodcast[]) => void;
+  onSubscriptionsChanged?: (nextSubs?: SavedPodcast[]) => void;
+  onOpenPodcast?: (podcast: UnifiedSearchPodcastTarget) => void;
 }
 
 export function SubscriptionsView({
   userId,
+  subscriptionsVersion,
+  onSubscriptionsSync,
   onSubscriptionsChanged,
+  onOpenPodcast,
 }: SubscriptionsViewProps) {
   const initialCached = useMemo(
     () => getCachedSubscriptions(userId),
@@ -34,10 +36,6 @@ export function SubscriptionsView({
     () => initialCached ?? []
   );
   const [loadingSubs, setLoadingSubs] = useState(() => initialCached === null);
-  const [query, setQuery] = useState("");
-  const [searching, setSearching] = useState(false);
-  const [searchResults, setSearchResults] = useState<PodcastSearchResult[]>([]);
-  const [searchTouched, setSearchTouched] = useState(false);
 
   const [rssUrl, setRssUrl] = useState("");
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -48,8 +46,6 @@ export function SubscriptionsView({
 
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
-  const [searchFocused, setSearchFocused] = useState(false);
-  const searchSectionRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -59,6 +55,7 @@ export function SubscriptionsView({
         if (active) {
           setSubscriptions(items);
           saveCachedSubscriptions(userId, items);
+          onSubscriptionsSync?.(items);
         }
       } catch (err) {
         if (active) {
@@ -75,43 +72,8 @@ export function SubscriptionsView({
     return () => {
       active = false;
     };
-  }, [userId]);
-
-  useEffect(() => {
-    const trimmed = query.trim();
-    if (trimmed.length < 3) {
-      setSearchResults([]);
-      setSearching(false);
-      setSearchTouched(false);
-      return;
-    }
-
-    let cancelled = false;
-    const timer = window.setTimeout(async () => {
-      setSearching(true);
-      setError(null);
-      try {
-        const results = await searchPodcasts(trimmed);
-        if (!cancelled) {
-          setSearchResults(results);
-          setSearchTouched(true);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setError(
-            err instanceof Error ? err.message : "Podcast search failed."
-          );
-        }
-      } finally {
-        if (!cancelled) setSearching(false);
-      }
-    }, 220);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [query]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId, subscriptionsVersion]);
 
   const subscribedById = useMemo(() => {
     const map = new Map<string, SavedPodcast>();
@@ -136,13 +98,13 @@ export function SubscriptionsView({
     setError(null);
     try {
       const saved = await subscribePodcast(podcastId, payload);
-      setSubscriptions((prev) => {
-        const filtered = prev.filter((p) => p.podcast_id !== saved.podcast_id);
-        const next = [saved, ...filtered];
-        saveCachedSubscriptions(userId, next);
-        return next;
-      });
-      onSubscriptionsChanged?.();
+      const next = [
+        saved,
+        ...subscriptions.filter((p) => p.podcast_id !== saved.podcast_id),
+      ];
+      setSubscriptions(next);
+      saveCachedSubscriptions(userId, next);
+      onSubscriptionsChanged?.(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to subscribe.");
     } finally {
@@ -155,12 +117,10 @@ export function SubscriptionsView({
     setError(null);
     try {
       await unsubscribePodcast(podcastId);
-      setSubscriptions((prev) => {
-        const next = prev.filter((p) => p.podcast_id !== podcastId);
-        saveCachedSubscriptions(userId, next);
-        return next;
-      });
-      onSubscriptionsChanged?.();
+      const next = subscriptions.filter((p) => p.podcast_id !== podcastId);
+      setSubscriptions(next);
+      saveCachedSubscriptions(userId, next);
+      onSubscriptionsChanged?.(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to unsubscribe.");
     } finally {
@@ -202,110 +162,6 @@ export function SubscriptionsView({
           {error}
         </div>
       )}
-
-      <section
-        ref={searchSectionRef}
-        className={`card stack search-section ${
-          searchFocused || query.trim().length > 0 ? "search-section-active" : ""
-        }`}
-      >
-        <div className="section-header">
-          <h2 className="section-title">Search podcasts</h2>
-          {query.length > 0 && (
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => {
-                setQuery("");
-                setSearchResults([]);
-                setSearchTouched(false);
-              }}
-            >
-              Clear
-            </button>
-          )}
-        </div>
-        <div className="search-input-wrap">
-          <input
-            type="search"
-            placeholder="Type 3+ characters to search podcasts..."
-            value={query}
-            onFocus={() => {
-              setSearchFocused(true);
-              searchSectionRef.current?.scrollIntoView({
-                block: "start",
-                behavior: "smooth",
-              });
-            }}
-            onBlur={() => setSearchFocused(false)}
-            onChange={(e) => setQuery(e.target.value)}
-            aria-label="Search podcasts"
-          />
-        </div>
-
-        {query.trim().length > 0 && query.trim().length < 3 && (
-          <p className="muted detail-hint">
-            Type at least 3 characters for suggestions...
-          </p>
-        )}
-
-        {searching && <p className="muted">Searching...</p>}
-
-        {!searching && searchTouched && query.trim().length >= 3 && searchResults.length === 0 && (
-          <p className="muted">No podcasts matched &ldquo;{query.trim()}&rdquo;.</p>
-        )}
-
-        {searchResults.length > 0 && (
-          <div className="list search-suggestions">
-            {searchResults.map((result) => {
-              const isSubscribed = subscribedById.has(result.podcast_id);
-              const isBusy = Boolean(busyIds[result.podcast_id]);
-
-              return (
-                <div key={result.podcast_id} className="sub-row">
-                  <img
-                    src={result.image_url}
-                    alt=""
-                    className="artwork-sm"
-                    loading="lazy"
-                  />
-                  <div className="sub-meta">
-                    <div className="sub-title">{result.title}</div>
-                    {result.author && (
-                      <div className="muted sub-author">{result.author}</div>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${
-                      isSubscribed ? "btn-secondary" : "btn-primary"
-                    }`}
-                    disabled={isBusy}
-                    onClick={() =>
-                      isSubscribed
-                        ? void handleUnsubscribe(result.podcast_id)
-                        : void handleSubscribe(result.podcast_id, {
-                            title: result.title,
-                            author: result.author,
-                            description: result.description,
-                            image_url: result.image_url,
-                            rss_url: result.rss_url,
-                            source: result.source,
-                          })
-                    }
-                  >
-                    {isBusy
-                      ? "..."
-                      : isSubscribed
-                        ? "Unsubscribe"
-                        : "Subscribe"}
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
 
       <section className="card stack">
         <h2 className="section-title">Add by RSS URL</h2>
@@ -391,13 +247,29 @@ export function SubscriptionsView({
         {loadingSubs ? (
           <p className="muted">Loading subscriptions...</p>
         ) : subscriptions.length === 0 ? (
-          <p className="muted">No subscribed podcasts yet.</p>
+          <p className="muted">
+            No subscribed podcasts yet. Use the search bar above to find shows.
+          </p>
         ) : (
           <div className="list">
             {subscriptions.map((sub) => {
               const isBusy = Boolean(busyIds[sub.podcast_id]);
               return (
-                <div key={sub.podcast_id} className="sub-row">
+                <div
+                  key={sub.podcast_id}
+                  className="sub-row search-episode-row"
+                  onClick={() =>
+                    onOpenPodcast?.({
+                      podcast_id: sub.podcast_id,
+                      title: sub.title,
+                      author: sub.author,
+                      description: sub.description,
+                      image_url: sub.image_url,
+                      rss_url: sub.rss_url,
+                      source: sub.source,
+                    })
+                  }
+                >
                   <img
                     src={sub.image_url}
                     alt=""
@@ -414,7 +286,10 @@ export function SubscriptionsView({
                     type="button"
                     className="btn btn-secondary btn-sm"
                     disabled={isBusy}
-                    onClick={() => void handleUnsubscribe(sub.podcast_id)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleUnsubscribe(sub.podcast_id);
+                    }}
                   >
                     {isBusy ? "..." : "Unsubscribe"}
                   </button>

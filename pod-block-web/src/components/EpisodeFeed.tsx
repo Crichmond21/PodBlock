@@ -15,6 +15,7 @@ import {
 import {
   formatAdsRemoved,
   formatDuration,
+  formatProcessingLabel,
   formatRelativeDate,
   stripHtml,
 } from "../utils/format";
@@ -36,6 +37,7 @@ interface EpisodeFeedProps {
   onPlayTrack: (track: PlayerTrack) => void;
   onSelectEpisode: (item: FeedEpisodeItem) => void;
   onItemsSync?: (items: FeedEpisodeItem[]) => void;
+  onSubscriptionsSync?: (subs: SavedPodcast[]) => void;
   onProcessRef?: (fn: (item: FeedEpisodeItem) => Promise<void>) => void;
   onActionBusyChange?: (busy: Record<string, boolean>) => void;
   onGoToSubscriptions: () => void;
@@ -50,23 +52,6 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function formatProcessingLabel(record: EpisodeSummary): string {
-  const stageMap: Record<string, string> = {
-    Pending: "Queued",
-    Processing: "Preparing",
-    Transcribing: "Transcribing",
-    Succeess: "Transcribed",
-    ExtractingAds: "Detecting ads",
-    AdsExtracted: "Ads detected",
-    RemovingAds: "Cutting ads",
-  };
-  const stage = stageMap[record.status] ?? "Processing";
-  if (record.chunk_count != null && record.chunk_count > 0) {
-    return `${stage} · ${record.completed_chunks}/${record.chunk_count}`;
-  }
-  return stage;
-}
-
 export function EpisodeFeed({
   userId,
   subscriptionsVersion,
@@ -75,6 +60,7 @@ export function EpisodeFeed({
   onPlayTrack,
   onSelectEpisode,
   onItemsSync,
+  onSubscriptionsSync,
   onProcessRef,
   onActionBusyChange,
   onGoToSubscriptions,
@@ -121,6 +107,10 @@ export function EpisodeFeed({
       saveCachedFeedItems(userId, items);
     }
   }, [items, onItemsSync, userId]);
+
+  useEffect(() => {
+    onSubscriptionsSync?.(subscriptions);
+  }, [onSubscriptionsSync, subscriptions]);
 
   useEffect(() => {
     autoQueueRanRef.current = false;

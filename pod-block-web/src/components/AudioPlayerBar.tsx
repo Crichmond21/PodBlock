@@ -91,6 +91,8 @@ export function AudioPlayerBar({
   const errorRetriedKeyRef = useRef<string | null>(null);
   const loadedKeyRef = useRef<string | null>(null);
   const lastHandledSeekSeqRef = useRef<number>(0);
+  const lastMediaPosSecRef = useRef<number>(-1);
+  const isPlayingRef = useRef(false);
   const dragStartRef = useRef<{ y: number; time: number } | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
@@ -345,9 +347,7 @@ export function AudioPlayerBar({
       title: trackTitle,
       artist: trackShow,
       album: "PodBlock",
-      artwork: trackArtwork
-        ? [{ src: trackArtwork, sizes: "512x512", type: "image/jpeg" }]
-        : [],
+      artwork: trackArtwork ? [{ src: trackArtwork }] : [],
     });
 
     const actions: Array<
@@ -355,6 +355,7 @@ export function AudioPlayerBar({
     > = [
       ["play", () => void togglePlayPauseRef.current()],
       ["pause", () => audioRef.current?.pause()],
+      ["stop", () => audioRef.current?.pause()],
       ["seekbackward", () => seekByRef.current(-10)],
       ["seekforward", () => seekByRef.current(10)],
       ["previoustrack", () => seekByRef.current(-10)],
@@ -389,6 +390,7 @@ export function AudioPlayerBar({
   }, [trackArtwork, trackEpisodeId, trackShow, trackTitle]);
 
   useEffect(() => {
+    isPlayingRef.current = isPlaying;
     if (!("mediaSession" in navigator)) return;
     navigator.mediaSession.playbackState = !track
       ? "none"
@@ -400,6 +402,9 @@ export function AudioPlayerBar({
   useEffect(() => {
     if (!("mediaSession" in navigator) || !track) return;
     if (!Number.isFinite(duration) || duration <= 0) return;
+    const wholeSec = Math.floor(currentTime);
+    if (wholeSec === lastMediaPosSecRef.current) return;
+    lastMediaPosSecRef.current = wholeSec;
     try {
       navigator.mediaSession.setPositionState({
         duration,
@@ -410,6 +415,42 @@ export function AudioPlayerBar({
       // ignore unsupported browsers
     }
   }, [currentTime, duration, speed, track]);
+
+  useEffect(() => {
+    if (!track) return;
+
+    const persistNow = () => {
+      const audio = audioRef.current;
+      if (!audio) return;
+      savePlaybackPosition(track.episode_id, audio.currentTime, track.variant);
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        persistNow();
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        const audio = audioRef.current;
+        const cached = urlCacheRef.current.get(trackCacheKey(track));
+        if (audio && audio.paused && isCachedUrlStale(cached)) {
+          void loadAndPlayEpisode(
+            track,
+            true,
+            audio.currentTime || currentTime,
+            false
+          );
+        }
+      }
+    };
+
+    window.addEventListener("pagehide", persistNow);
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      window.removeEventListener("pagehide", persistNow);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [currentTime, isCachedUrlStale, loadAndPlayEpisode, track]);
 
   function handleSelectSpeed(idx: number) {
     setSpeedIndex(idx);
@@ -460,7 +501,8 @@ export function AudioPlayerBar({
     <>
       <audio
         ref={audioRef}
-        preload="metadata"
+        preload="auto"
+        playsInline
         onLoadedMetadata={() => {
           const audio = audioRef.current;
           if (!audio) return;
@@ -480,10 +522,12 @@ export function AudioPlayerBar({
           }
         }}
         onPlay={() => {
+          isPlayingRef.current = true;
           setIsPlaying(true);
           onPlayingChange(true);
         }}
         onPause={() => {
+          isPlayingRef.current = false;
           setIsPlaying(false);
           onPlayingChange(false);
           if (audioRef.current) {
@@ -519,7 +563,7 @@ export function AudioPlayerBar({
           }
           errorRetriedKeyRef.current = trackKey;
           const resumeAt = audioRef.current?.currentTime || currentTime;
-          void loadAndPlayEpisode(track, true, resumeAt, isPlaying);
+          void loadAndPlayEpisode(track, true, resumeAt, isPlayingRef.current);
         }}
       />
 

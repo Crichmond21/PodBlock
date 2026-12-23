@@ -1,3 +1,22 @@
+import { EpisodeSummary } from "../types";
+
+export function formatProcessingLabel(record: EpisodeSummary): string {
+  const stageMap: Record<string, string> = {
+    Pending: "Queued",
+    Processing: "Preparing",
+    Transcribing: "Transcribing",
+    Succeess: "Transcribed",
+    ExtractingAds: "Detecting ads",
+    AdsExtracted: "Ads detected",
+    RemovingAds: "Cutting ads",
+  };
+  const stage = stageMap[record.status] ?? "Processing";
+  if (record.chunk_count != null && record.chunk_count > 0) {
+    return `${stage} · ${record.completed_chunks}/${record.chunk_count}`;
+  }
+  return stage;
+}
+
 export function formatDuration(seconds: number | null | undefined): string {
   if (seconds == null || !Number.isFinite(seconds) || seconds < 0) {
     return "--:--";

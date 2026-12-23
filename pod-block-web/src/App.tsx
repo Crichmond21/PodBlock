@@ -8,14 +8,20 @@ import { EpisodeFeed } from "./components/EpisodeFeed";
 import { LoginView } from "./components/LoginView";
 import { SubscriptionsView } from "./components/SubscriptionsView";
 import {
+  UnifiedSearch,
+  UnifiedSearchPodcastTarget,
+} from "./components/UnifiedSearch";
+import {
   AudioVariant,
   FeedEpisodeItem,
   MeResponse,
   PlayerTrack,
+  SavedPodcast,
 } from "./types";
 import {
   clearCachedMe,
   getCachedMe,
+  getCachedSubscriptions,
   getLastPlayedTrack,
   getStoredTheme,
   getSystemTheme,
@@ -26,6 +32,16 @@ import {
 } from "./utils/storage";
 
 type Tab = "feed" | "subscriptions" | "admin";
+
+interface NavSnapshot {
+  podblock: true;
+  stepId: number;
+  tab: Tab;
+  searchActive: boolean;
+  selectedPodcast: UnifiedSearchPodcastTarget | null;
+  playerExpanded: boolean;
+  detailEpisodeId: string | null;
+}
 
 interface AccessBlockedState {
   code?: string;
@@ -49,7 +65,11 @@ export function App() {
 
   const [tab, setTab] = useState<Tab>("feed");
   const [subscriptionsVersion, setSubscriptionsVersion] = useState(0);
+  const [subscriptions, setSubscriptions] = useState<SavedPodcast[]>([]);
   const [feedItems, setFeedItems] = useState<FeedEpisodeItem[]>([]);
+  const [searchActive, setSearchActive] = useState(false);
+  const [selectedSearchPodcast, setSelectedSearchPodcast] =
+    useState<UnifiedSearchPodcastTarget | null>(null);
   const [detailEpisodeId, setDetailEpisodeId] = useState<string | null>(null);
   const [fallbackDetailItem, setFallbackDetailItem] =
     useState<FeedEpisodeItem | null>(null);
@@ -59,6 +79,20 @@ export function App() {
   const processFnRef = useRef<((item: FeedEpisodeItem) => Promise<void>) | null>(
     null
   );
+  const detailItemCacheRef = useRef<Map<string, FeedEpisodeItem>>(new Map());
+  const nextStepIdRef = useRef(1);
+  const navStackRef = useRef<NavSnapshot[]>([
+    {
+      podblock: true,
+      stepId: 0,
+      tab: "feed",
+      searchActive: false,
+      selectedPodcast: null,
+      playerExpanded: false,
+      detailEpisodeId: null,
+    },
+  ]);
+  const historyInitializedRef = useRef(false);
 
   const [currentTrack, setCurrentTrack] = useState<PlayerTrack | null>(null);
   const [playSignal, setPlaySignal] = useState(0);
@@ -96,6 +130,147 @@ export function App() {
       .forEach((meta) => meta.setAttribute("content", themeColor));
   }, [effectiveTheme]);
 
+  const applyNavSnapshot = useCallback((snap: NavSnapshot) => {
+    setTab(snap.tab);
+    setSearchActive(snap.searchActive);
+    setSelectedSearchPodcast(snap.selectedPodcast);
+    setPlayerExpanded(snap.playerExpanded);
+    setDetailEpisodeId(snap.detailEpisodeId);
+    if (snap.detailEpisodeId) {
+      setFallbackDetailItem(
+        detailItemCacheRef.current.get(snap.detailEpisodeId) ?? null
+      );
+    } else {
+      setFallbackDetailItem(null);
+    }
+  }, []);
+
+  const currentNavSnapshot = useCallback(
+    (): NavSnapshot =>
+      navStackRef.current[navStackRef.current.length - 1] ?? {
+        podblock: true,
+        stepId: 0,
+        tab: "feed",
+        searchActive: false,
+        selectedPodcast: null,
+        playerExpanded: false,
+        detailEpisodeId: null,
+      },
+    []
+  );
+
+  const pushNav = useCallback(
+    (partial: Omit<NavSnapshot, "podblock" | "stepId">) => {
+      const next: NavSnapshot = {
+        podblock: true,
+        stepId: nextStepIdRef.current++,
+        ...partial,
+      };
+      navStackRef.current = [...navStackRef.current, next];
+      applyNavSnapshot(next);
+      window.history.pushState(next, "");
+    },
+    [applyNavSnapshot]
+  );
+
+  const replaceNav = useCallback(
+    (partial: Omit<NavSnapshot, "podblock" | "stepId">) => {
+      const cur = currentNavSnapshot();
+      const next: NavSnapshot = {
+        podblock: true,
+        stepId: cur.stepId,
+        ...partial,
+      };
+      navStackRef.current = [
+        ...navStackRef.current.slice(0, -1),
+        next,
+      ];
+      applyNavSnapshot(next);
+      window.history.replaceState(next, "");
+    },
+    [applyNavSnapshot, currentNavSnapshot]
+  );
+
+  const popToNavMatch = useCallback(
+    (
+      predicate: (snap: NavSnapshot) => boolean,
+      fallback: Omit<NavSnapshot, "podblock" | "stepId">
+    ) => {
+      const stack = navStackRef.current;
+      for (let i = stack.length - 2; i >= 0; i--) {
+        if (predicate(stack[i])) {
+          const steps = stack.length - 1 - i;
+          window.history.go(-steps);
+          return;
+        }
+      }
+      replaceNav(fallback);
+    },
+    [replaceNav]
+  );
+
+  useEffect(() => {
+    if (!authenticated || accessBlocked || !me) return;
+
+    if (!historyInitializedRef.current) {
+      historyInitializedRef.current = true;
+      const root: NavSnapshot = {
+        podblock: true,
+        stepId: 0,
+        tab: "feed",
+        searchActive: false,
+        selectedPodcast: null,
+        playerExpanded: false,
+        detailEpisodeId: null,
+      };
+      navStackRef.current = [root];
+      window.history.replaceState(root, "");
+    }
+
+    const onPopState = (event: PopStateEvent) => {
+      const state = event.state as Partial<NavSnapshot> | null;
+      if (state && state.podblock) {
+        const idx = navStackRef.current.findIndex(
+          (entry) => entry.stepId === state.stepId
+        );
+        if (idx >= 0) {
+          navStackRef.current = navStackRef.current.slice(0, idx + 1);
+        } else {
+          navStackRef.current = [
+            {
+              podblock: true,
+              stepId: typeof state.stepId === "number" ? state.stepId : 0,
+              tab: state.tab ?? "feed",
+              searchActive: Boolean(state.searchActive),
+              selectedPodcast: state.selectedPodcast ?? null,
+              playerExpanded: Boolean(state.playerExpanded),
+              detailEpisodeId: state.detailEpisodeId ?? null,
+            },
+          ];
+        }
+        applyNavSnapshot(navStackRef.current[navStackRef.current.length - 1]);
+        return;
+      }
+
+      const root: NavSnapshot = {
+        podblock: true,
+        stepId: 0,
+        tab: "feed",
+        searchActive: false,
+        selectedPodcast: null,
+        playerExpanded: false,
+        detailEpisodeId: null,
+      };
+      navStackRef.current = [root];
+      applyNavSnapshot(root);
+    };
+
+    window.addEventListener("popstate", onPopState);
+    return () => {
+      window.removeEventListener("popstate", onPopState);
+    };
+  }, [accessBlocked, applyNavSnapshot, authenticated, me]);
+
   const handleSignOut = useCallback(() => {
     clearTokens();
     clearCachedMe();
@@ -106,8 +281,11 @@ export function App() {
     setCurrentTrack(null);
     setDetailEpisodeId(null);
     setFallbackDetailItem(null);
+    setSearchActive(false);
+    setSelectedSearchPodcast(null);
     setPlayerExpanded(false);
     setIsPlaying(false);
+    historyInitializedRef.current = false;
     restoredTrackForUserRef.current = null;
     setTab("feed");
   }, []);
@@ -218,23 +396,192 @@ export function App() {
     [feedItems]
   );
 
-  const handleSelectEpisode = useCallback((item: FeedEpisodeItem) => {
-    setDetailEpisodeId(item.episode_id);
-    setFallbackDetailItem(item);
-  }, []);
+  const handleSelectEpisode = useCallback(
+    (item: FeedEpisodeItem) => {
+      detailItemCacheRef.current.set(item.episode_id, item);
+      const cur = currentNavSnapshot();
+      if (cur.detailEpisodeId === item.episode_id) return;
+      pushNav({
+        tab: cur.tab,
+        searchActive: cur.searchActive,
+        selectedPodcast: cur.selectedPodcast,
+        playerExpanded: cur.playerExpanded,
+        detailEpisodeId: item.episode_id,
+      });
+    },
+    [currentNavSnapshot, pushNav]
+  );
+
+  const handleCloseDetail = useCallback(() => {
+    const cur = currentNavSnapshot();
+    if (!cur.detailEpisodeId) {
+      setDetailEpisodeId(null);
+      setFallbackDetailItem(null);
+      return;
+    }
+    popToNavMatch((snap) => snap.detailEpisodeId === null, {
+      tab: cur.tab,
+      searchActive: cur.searchActive,
+      selectedPodcast: cur.selectedPodcast,
+      playerExpanded: cur.playerExpanded,
+      detailEpisodeId: null,
+    });
+  }, [currentNavSnapshot, popToNavMatch]);
+
+  const handlePlayerExpandedChange = useCallback(
+    (nextExpanded: boolean) => {
+      const cur = currentNavSnapshot();
+      if (nextExpanded) {
+        if (cur.playerExpanded && !cur.detailEpisodeId) return;
+        pushNav({
+          tab: cur.tab,
+          searchActive: cur.searchActive,
+          selectedPodcast: cur.selectedPodcast,
+          playerExpanded: true,
+          detailEpisodeId: null,
+        });
+        return;
+      }
+      if (!cur.playerExpanded) {
+        setPlayerExpanded(false);
+        return;
+      }
+      popToNavMatch((snap) => !snap.playerExpanded && snap.detailEpisodeId === null, {
+        tab: cur.tab,
+        searchActive: cur.searchActive,
+        selectedPodcast: cur.selectedPodcast,
+        playerExpanded: false,
+        detailEpisodeId: null,
+      });
+    },
+    [currentNavSnapshot, popToNavMatch, pushNav]
+  );
+
+  const handleSearchActiveChange = useCallback(
+    (nextActive: boolean) => {
+      const cur = currentNavSnapshot();
+      if (nextActive) {
+        if (cur.searchActive) return;
+        pushNav({
+          tab: cur.tab,
+          searchActive: true,
+          selectedPodcast: null,
+          playerExpanded: false,
+          detailEpisodeId: null,
+        });
+        return;
+      }
+      if (!cur.searchActive && !cur.selectedPodcast) {
+        setSearchActive(false);
+        setSelectedSearchPodcast(null);
+        return;
+      }
+      popToNavMatch(
+        (snap) => !snap.searchActive && snap.selectedPodcast === null,
+        {
+          tab: cur.tab,
+          searchActive: false,
+          selectedPodcast: null,
+          playerExpanded: false,
+          detailEpisodeId: null,
+        }
+      );
+    },
+    [currentNavSnapshot, popToNavMatch, pushNav]
+  );
+
+  const handleSelectSearchPodcast = useCallback(
+    (podcast: UnifiedSearchPodcastTarget | null) => {
+      const cur = currentNavSnapshot();
+      if (podcast) {
+        if (cur.selectedPodcast?.podcast_id === podcast.podcast_id) return;
+        pushNav({
+          tab: cur.tab,
+          searchActive: true,
+          selectedPodcast: podcast,
+          playerExpanded: false,
+          detailEpisodeId: null,
+        });
+        return;
+      }
+      if (!cur.selectedPodcast) {
+        setSelectedSearchPodcast(null);
+        return;
+      }
+      popToNavMatch((snap) => snap.selectedPodcast === null, {
+        tab: cur.tab,
+        searchActive: cur.searchActive,
+        selectedPodcast: null,
+        playerExpanded: false,
+        detailEpisodeId: null,
+      });
+    },
+    [currentNavSnapshot, popToNavMatch, pushNav]
+  );
+
+  const handleTabChange = useCallback(
+    (nextTab: Tab) => {
+      const cur = currentNavSnapshot();
+      if (
+        cur.tab === nextTab &&
+        !cur.searchActive &&
+        !cur.selectedPodcast &&
+        !cur.playerExpanded &&
+        !cur.detailEpisodeId
+      ) {
+        return;
+      }
+      if (nextTab === "feed") {
+        popToNavMatch(
+          (snap) =>
+            snap.tab === "feed" &&
+            !snap.searchActive &&
+            snap.selectedPodcast === null &&
+            !snap.playerExpanded &&
+            snap.detailEpisodeId === null,
+          {
+            tab: "feed",
+            searchActive: false,
+            selectedPodcast: null,
+            playerExpanded: false,
+            detailEpisodeId: null,
+          }
+        );
+        return;
+      }
+      if (
+        cur.tab === "feed" &&
+        !cur.searchActive &&
+        !cur.selectedPodcast &&
+        !cur.playerExpanded &&
+        !cur.detailEpisodeId
+      ) {
+        pushNav({
+          tab: nextTab,
+          searchActive: false,
+          selectedPodcast: null,
+          playerExpanded: false,
+          detailEpisodeId: null,
+        });
+      } else {
+        replaceNav({
+          tab: nextTab,
+          searchActive: false,
+          selectedPodcast: null,
+          playerExpanded: false,
+          detailEpisodeId: null,
+        });
+      }
+    },
+    [currentNavSnapshot, popToNavMatch, pushNav, replaceNav]
+  );
 
   const handleOpenCurrentTrackDetails = useCallback(() => {
     if (!currentTrack) return;
     const found = feedItems.find(
       (entry) => entry.episode_id === currentTrack.episode_id
     );
-    if (found) {
-      setDetailEpisodeId(found.episode_id);
-      setFallbackDetailItem(found);
-      return;
-    }
-    setDetailEpisodeId(currentTrack.episode_id);
-    setFallbackDetailItem({
+    const targetItem: FeedEpisodeItem = found ?? {
       episode_id: currentTrack.episode_id,
       raw_guid: currentTrack.episode_id,
       podcast_id: currentTrack.podcast_id,
@@ -245,8 +592,9 @@ export function App() {
       date_published: new Date().toISOString(),
       mp3_rss_link: currentTrack.mp3_rss_link ?? "",
       record: null,
-    });
-  }, [currentTrack, feedItems]);
+    };
+    handleSelectEpisode(targetItem);
+  }, [currentTrack, feedItems, handleSelectEpisode]);
 
   const registerProcessFn = useCallback(
     (fn: (item: FeedEpisodeItem) => Promise<void>) => {
@@ -257,6 +605,7 @@ export function App() {
 
   const activeDetailItem = detailEpisodeId
     ? (feedItems.find((entry) => entry.episode_id === detailEpisodeId) ??
+        detailItemCacheRef.current.get(detailEpisodeId) ??
         fallbackDetailItem)
     : null;
 
@@ -265,6 +614,9 @@ export function App() {
     if (restoredTrackForUserRef.current === me.user_id) return;
     restoredTrackForUserRef.current = me.user_id;
     setCurrentTrack((prev) => prev ?? getLastPlayedTrack(me.user_id));
+    setSubscriptions((prev) =>
+      prev.length > 0 ? prev : (getCachedSubscriptions(me.user_id) ?? [])
+    );
   }, [me?.user_id]);
 
   useEffect(() => {
@@ -434,14 +786,14 @@ export function App() {
         <button
           type="button"
           className={`tab ${tab === "feed" ? "tab-active" : ""}`}
-          onClick={() => setTab("feed")}
+          onClick={() => handleTabChange("feed")}
         >
           Feed
         </button>
         <button
           type="button"
           className={`tab ${tab === "subscriptions" ? "tab-active" : ""}`}
-          onClick={() => setTab("subscriptions")}
+          onClick={() => handleTabChange("subscriptions")}
         >
           Subscriptions
         </button>
@@ -449,7 +801,7 @@ export function App() {
           <button
             type="button"
             className={`tab ${tab === "admin" ? "tab-active" : ""}`}
-            onClick={() => setTab("admin")}
+            onClick={() => handleTabChange("admin")}
           >
             Admin
           </button>
@@ -457,7 +809,31 @@ export function App() {
       </nav>
 
       <main className="main-content">
-        <div className={tab === "feed" ? "" : "tab-panel-hidden"}>
+        {tab !== "admin" && (
+          <UnifiedSearch
+            userId={me.user_id}
+            active={searchActive}
+            feedItems={feedItems}
+            subscriptions={subscriptions}
+            selectedPodcast={selectedSearchPodcast}
+            currentTrack={currentTrack}
+            isPlaying={isPlaying}
+            actionBusyMap={actionBusyMap}
+            onActiveChange={handleSearchActiveChange}
+            onSelectPodcast={handleSelectSearchPodcast}
+            onSubscriptionsUpdated={(nextSubs) => {
+              setSubscriptions(nextSubs);
+              setSubscriptionsVersion((v) => v + 1);
+            }}
+            onPlayTrack={handlePlayTrack}
+            onSelectEpisode={handleSelectEpisode}
+            onProcess={(item) => {
+              void processFnRef.current?.(item);
+            }}
+          />
+        )}
+
+        <div className={tab === "feed" && !searchActive ? "" : "tab-panel-hidden"}>
           <EpisodeFeed
             userId={me.user_id}
             subscriptionsVersion={subscriptionsVersion}
@@ -466,17 +842,28 @@ export function App() {
             onPlayTrack={handlePlayTrack}
             onSelectEpisode={handleSelectEpisode}
             onItemsSync={setFeedItems}
+            onSubscriptionsSync={setSubscriptions}
             onProcessRef={registerProcessFn}
             onActionBusyChange={setActionBusyMap}
-            onGoToSubscriptions={() => setTab("subscriptions")}
+            onGoToSubscriptions={() => handleTabChange("subscriptions")}
           />
         </div>
-        <div className={tab === "subscriptions" ? "" : "tab-panel-hidden"}>
+        <div
+          className={
+            tab === "subscriptions" && !searchActive ? "" : "tab-panel-hidden"
+          }
+        >
           <SubscriptionsView
             userId={me.user_id}
-            onSubscriptionsChanged={() =>
-              setSubscriptionsVersion((v) => v + 1)
-            }
+            subscriptionsVersion={subscriptionsVersion}
+            onSubscriptionsSync={setSubscriptions}
+            onSubscriptionsChanged={(nextSubs) => {
+              if (nextSubs) {
+                setSubscriptions(nextSubs);
+              }
+              setSubscriptionsVersion((v) => v + 1);
+            }}
+            onOpenPodcast={(podcast) => handleSelectSearchPodcast(podcast)}
           />
         </div>
         {tab === "admin" && me.role === "admin" && <AdminView me={me} />}
@@ -492,10 +879,7 @@ export function App() {
             ? Boolean(actionBusyMap[activeDetailItem.episode_id])
             : false
         }
-        onClose={() => {
-          setDetailEpisodeId(null);
-          setFallbackDetailItem(null);
-        }}
+        onClose={handleCloseDetail}
         onPlayTrack={handlePlayTrack}
         onSwitchVariant={handleSwitchVariant}
         onProcess={(item) => {
@@ -508,7 +892,7 @@ export function App() {
         playSignal={playSignal}
         seekRequest={seekRequest}
         expanded={playerExpanded}
-        onExpandedChange={setPlayerExpanded}
+        onExpandedChange={handlePlayerExpandedChange}
         onPlayingChange={setIsPlaying}
         onSwitchVariant={(variant) => handleSwitchVariant(variant)}
         onOpenDetails={handleOpenCurrentTrackDetails}
