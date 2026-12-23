@@ -779,6 +779,11 @@ async function extractWindowWithRetry(
 const COMMERCIAL_TEXT_SIGNAL =
     /\b(?:dot\s+(?:com|org|net|io|co)|brought to you by|sponsored by|our sponsor|supporting the sponsors|support (?:of the show |for (?:this|today'?s) (?:episode|show) )?(?:is )?(?:coming in|comes from)|promo(?:\s*code)?|discount(?:\s*code)?|coupon|free (?:quote|trial|inspection|shipping)|no late fees|link in (?:the )?(?:description|show notes|bio)|check the show notes|enter to win|giveaway|patreon|subscribe to (?:it|the podcast))\b|\b[a-z0-9-]+\.(?:com|org|net|io|co|fm|ai|skin|app)\b|\b\d{1,2}\s*%\s*off\b|\$\d+\s*off\b/i;
 
+const EMAIL_OUTREACH_PHRASE =
+    /\b[A-Z][a-z]{1,15}(?:,\s*(?:he|she)'?s)?\s+at\s+[a-z0-9-]+\.(?:com|org|net|io|co|fm|ai|skin|app)\b(?!\s*(?:slash|\/))/g;
+const LISTENER_OUTREACH_CONTEXT =
+    /\b(?:send\s+(?:us\s+)?(?:a\s+note|an?\s+email)|email\s+(?:us|me|him|her)|come\s+review|borrow\s+one)\b/i;
+
 function intervalHasCommercialSignal(
     segments: TranscriptionSegment[],
     interval: AdInterval
@@ -786,13 +791,25 @@ function intervalHasCommercialSignal(
     if (interval.adType === "dynamic_insertion") {
         return true;
     }
-    const text = segments
+    const rawText = segments
         .filter(
             (s) => s.end > interval.startSeconds && s.start < interval.endSeconds
         )
         .map((s) => s.text)
         .join(" ");
+    const text = LISTENER_OUTREACH_CONTEXT.test(rawText)
+        ? rawText.replace(EMAIL_OUTREACH_PHRASE, " ")
+        : rawText;
     return COMMERCIAL_TEXT_SIGNAL.test(text);
+}
+
+function formatSponsorsSummaryForRefinement(
+    episodeDescription?: string
+): string | undefined {
+    if (!episodeDescription) return undefined;
+    const withoutChapters = episodeDescription.split(/\bCHAPTERS:\s*/i)[0].trim();
+    if (!withoutChapters) return undefined;
+    return withoutChapters.slice(0, 1000);
 }
 
 function buildIntervalRefinementPrompt(
@@ -800,6 +817,7 @@ function buildIntervalRefinementPrompt(
     interval: AdInterval,
     podcastTitle?: string,
     episodeTitle?: string,
+    episodeDescription?: string,
     repairError?: string,
     jsonOnlyFallback: boolean = false
 ): { system: string; user: string } {
@@ -828,9 +846,13 @@ function buildIntervalRefinementPrompt(
               `Respond strictly via the ${TOOL_NAME} tool (or valid JSON if tool invocation is disabled).`,
           ].join("\n");
 
+    const sponsorContext = isDynamic
+        ? undefined
+        : formatSponsorsSummaryForRefinement(episodeDescription);
     const lines = [
         podcastTitle ? `Show Name: ${podcastTitle}` : null,
         episodeTitle ? `Episode Title: ${episodeTitle}` : null,
+        sponsorContext ? `Episode Sponsor Context: ${sponsorContext}` : null,
         `Confirmed Ad to Refine: sponsor="${interval.sponsor ?? "unknown"}", currently marked around ${formatSegmentTimestamp(interval.startSeconds)}–${formatSegmentTimestamp(interval.endSeconds)} (${interval.reason})`,
         `Zoomed Transcript Window (segments #${podWindow.startSegmentId}..#${podWindow.endSegmentId}):`,
         "",
@@ -857,10 +879,11 @@ async function refineSingleIntervalBoundaries(
     segmentsById: Map<number, TranscriptionSegment>,
     podcastTitle: string | undefined,
     episodeTitle: string | undefined,
+    episodeDescription: string | undefined,
     maxAttempts: number
 ): Promise<{ intervals: AdInterval[]; usage: AdExtractionUsage }> {
     const sliceStart = Math.max(0, interval.startSeconds - 45);
-    const sliceEnd = interval.endSeconds + 80;
+    const sliceEnd = interval.endSeconds + 65;
     const windowSegments = orderedSegments.filter(
         (s) => s.end >= sliceStart && s.start <= sliceEnd
     );
@@ -900,6 +923,7 @@ async function refineSingleIntervalBoundaries(
                     interval,
                     podcastTitle,
                     episodeTitle,
+                    episodeDescription,
                     repairError,
                     jsonOnlyFallback
                 )
@@ -1128,6 +1152,7 @@ export async function extractAdIntervals(
                 segmentsById,
                 options.podcastTitle,
                 options.episodeTitle,
+                options.episodeDescription,
                 maxAttemptsPerWindow
             );
             refinedList.push(...refined.intervals);

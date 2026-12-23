@@ -1192,4 +1192,80 @@ describe("adExtractor", () => {
             },
         ]);
     });
+
+    it("filters out staff email outreach mentions lacking commercial offers", async () => {
+        const outreachTrans: NormalizedTranscription = {
+            durationSeconds: 300,
+            text: "Sean at carsandbids.com send us a note. Get your free quote at ethos.com/cars today.",
+            segments: [
+                {
+                    id: 0,
+                    start: 30,
+                    end: 65,
+                    text: "If you get one, Sean at carsandbids.com, send us a note, we will review your pickup truck.",
+                },
+                {
+                    id: 1,
+                    start: 100,
+                    end: 150,
+                    text: "Get your free quote at ethos.com/cars today.",
+                },
+            ],
+        };
+        const mockClient = {
+            send: jest.fn().mockResolvedValueOnce({
+                stopReason: "tool_use",
+                usage: { inputTokens: 150, outputTokens: 40 },
+                output: {
+                    message: {
+                        role: "assistant",
+                        content: [
+                            {
+                                toolUse: {
+                                    toolUseId: "p1-outreach",
+                                    name: "record_ad_intervals",
+                                    input: {
+                                        ad_intervals: [
+                                            {
+                                                startSegmentId: 0,
+                                                endSegmentId: 0,
+                                                confidence: "high",
+                                                adType: "host_read",
+                                                sponsor: "carsandbids.com",
+                                                reason: "Staff email outreach",
+                                            },
+                                            {
+                                                startSegmentId: 1,
+                                                endSegmentId: 1,
+                                                confidence: "high",
+                                                adType: "host_read",
+                                                sponsor: "Ethos",
+                                                reason: "Ethos quote CTA",
+                                            },
+                                        ],
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                },
+            }),
+        };
+
+        const result = await extractAdIntervals(outreachTrans, {
+            refineBoundaries: false,
+            client: mockClient as any,
+        });
+
+        expect(result.ad_intervals).toEqual([
+            {
+                startSeconds: 100,
+                endSeconds: 150,
+                confidence: "high",
+                adType: "host_read",
+                sponsor: "Ethos",
+                reason: "Ethos quote CTA",
+            },
+        ]);
+    });
 });
