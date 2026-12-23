@@ -1,10 +1,13 @@
 import {
+  AdFlag,
+  AdFlagIssueType,
   AdminUser,
   AudioVariant,
   EpisodeAudioResponse,
   EpisodeDetail,
   EpisodeSummary,
   FeedEpisodeItem,
+  FlaggedEpisodeSummary,
   MeResponse,
   PodcastFeedPreview,
   PodcastSearchResult,
@@ -13,7 +16,7 @@ import {
   SavedPodcastSource,
   UserRole,
 } from "../types";
-import { clearTokens, getValidIdToken } from "./cognito";
+import { clearTokens, getValidIdToken, hasCachedSession } from "./cognito";
 
 export class ApiError extends Error {
   status: number;
@@ -49,9 +52,15 @@ export async function apiFetch<T>(
   let token = await getValidIdToken(false);
 
   if (!token) {
-    clearTokens();
-    unauthorizedListener?.();
-    throw new ApiError(401, "Session expired. Please sign in again.");
+    if (!hasCachedSession()) {
+      clearTokens();
+      unauthorizedListener?.();
+      throw new ApiError(401, "Session expired. Please sign in again.");
+    }
+    throw new ApiError(
+      503,
+      "Unable to refresh session right now. Check your connection and try again."
+    );
   }
 
   const isIdempotentGet =
@@ -105,6 +114,11 @@ export async function apiFetch<T>(
     const refreshedToken = await getValidIdToken(true);
     if (refreshedToken) {
       res = await doRequest(refreshedToken);
+    } else if (hasCachedSession()) {
+      throw new ApiError(
+        503,
+        "Unable to verify session right now. Check your connection and try again."
+      );
     }
   }
 
@@ -411,4 +425,42 @@ export async function revokeAdminUser(userId: string): Promise<AdminUser> {
     { method: "POST" }
   );
   return res.user;
+}
+
+export interface FlagEpisodeAdPayload {
+  interval_index?: number;
+  start_seconds?: number;
+  end_seconds?: number;
+  issue_type: AdFlagIssueType;
+  note?: string;
+}
+
+export async function flagEpisodeAd(
+  episodeId: string,
+  payload: FlagEpisodeAdPayload
+): Promise<AdFlag> {
+  const res = await apiFetch<{ flag: AdFlag }>(
+    `/episodes/${encodeURIComponent(episodeId)}/flags`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return res.flag;
+}
+
+export async function listAdminFlags(): Promise<FlaggedEpisodeSummary[]> {
+  const res = await apiFetch<{ items?: FlaggedEpisodeSummary[] }>("/admin/flags");
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function resolveAdminFlag(
+  episodeId: string,
+  flagId: string
+): Promise<AdFlag[]> {
+  const res = await apiFetch<{ remaining_flags?: AdFlag[] }>(
+    `/admin/episodes/${encodeURIComponent(episodeId)}/flags/${encodeURIComponent(flagId)}`,
+    { method: "DELETE" }
+  );
+  return Array.isArray(res.remaining_flags) ? res.remaining_flags : [];
 }

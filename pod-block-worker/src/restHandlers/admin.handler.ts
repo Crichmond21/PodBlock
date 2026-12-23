@@ -9,6 +9,7 @@ import {
 } from "@aws-sdk/client-cognito-identity-provider";
 import { randomBytes } from "crypto";
 import { z } from "zod";
+import { Episode } from "../types/episode";
 import { UserProfileSchema, UserRoleSchema } from "../types/user";
 import { getUsersTableName } from "../utils/authMiddleware";
 import { DynamoDBHandler } from "../utils/dynamoDBHandler";
@@ -20,6 +21,10 @@ import {
 
 const cognitoClient = new CognitoIdentityProviderClient({});
 const usersDb = new DynamoDBHandler(UserProfileSchema, getUsersTableName());
+const episodeAdminDb = new DynamoDBHandler(
+    Episode,
+    process.env.EPISODE_TABLE_NAME || "PodBlock-Episode"
+);
 
 const InviteUserSchema = z.object({
     email: z.string().email(),
@@ -247,3 +252,102 @@ export const RevokeUserAdminHandler: apiCallHandler = {
         }
     },
 };
+
+export function createListFlagsAdminHandler(
+    db: Pick<DynamoDBHandler<typeof Episode>, "scanAll"> = episodeAdminDb
+): apiCallHandler {
+    return {
+        path: "/admin/flags",
+        method: "GET",
+        requireAdmin: true,
+        handle: async () => {
+            try {
+                const flaggedEpisodes = await db.scanAll({
+                    filterExpression: "attribute_exists(ad_flags) AND size(ad_flags) > :zero",
+                    expressionAttributeValues: { ":zero": 0 },
+                });
+
+                const items = flaggedEpisodes
+                    .filter((ep) => (ep.ad_flags?.length ?? 0) > 0)
+                    .map((ep) => {
+                        const flags = [...(ep.ad_flags ?? [])].sort((a, b) =>
+                            b.created_at.localeCompare(a.created_at)
+                        );
+                        return {
+                            episode_id: ep.episode_guid,
+                            podcast_id: ep.podcast_id,
+                            podcast_title: ep.podcast_title ?? ep.podcast_id,
+                            title: ep.title,
+                            ad_extraction_model: ep.ad_extraction_model ?? null,
+                            latest_flagged_at: flags[0]?.created_at ?? ep.updated_at ?? "",
+                            flags,
+                        };
+                    })
+                    .sort((a, b) =>
+                        b.latest_flagged_at.localeCompare(a.latest_flagged_at)
+                    );
+
+                return jsonResponse(200, { items });
+            } catch (error) {
+                console.error("Error listing ad flags:", error);
+                return jsonResponse(500, { message: "Internal Server Error" });
+            }
+        },
+    };
+}
+
+export const ListFlagsAdminHandler: apiCallHandler = createListFlagsAdminHandler();
+
+export function createResolveFlagAdminHandler(
+    db: Pick<DynamoDBHandler<typeof Episode>, "read" | "updateFields"> = episodeAdminDb
+): apiCallHandler {
+    return {
+        path: "/admin/episodes/{episodeId}/flags/{flagId}",
+        method: "DELETE",
+        requireAdmin: true,
+        handle: async (ctx: ApiRequestContext) => {
+            try {
+                const episodeId = ctx.pathParams.episodeId;
+                const flagId = ctx.pathParams.flagId;
+                if (!episodeId || !flagId) {
+                    return jsonResponse(400, { message: "Missing episodeId or flagId" });
+                }
+
+                const episode = await db.read({ episode_guid: episodeId });
+                if (!episode) {
+                    return jsonResponse(404, { message: "Episode not found" });
+                }
+
+                const currentFlags = episode.ad_flags ?? [];
+                const nextFlags =
+                    flagId === "all"
+                        ? []
+                        : currentFlags.filter((f) => f.flag_id !== flagId);
+                const now = new Date().toISOString();
+
+                if (nextFlags.length === 0) {
+                    await db.updateFields(
+                        { episode_guid: episodeId },
+                        { updated_at: now },
+                        ["ad_flags"]
+                    );
+                } else {
+                    await db.updateFields(
+                        { episode_guid: episodeId },
+                        { ad_flags: nextFlags, updated_at: now }
+                    );
+                }
+
+                return jsonResponse(200, {
+                    episode_id: episodeId,
+                    remaining_flags: nextFlags,
+                });
+            } catch (error) {
+                console.error("Error resolving ad flag:", error);
+                return jsonResponse(500, { message: "Internal Server Error" });
+            }
+        },
+    };
+}
+
+export const ResolveFlagAdminHandler: apiCallHandler = createResolveFlagAdminHandler();

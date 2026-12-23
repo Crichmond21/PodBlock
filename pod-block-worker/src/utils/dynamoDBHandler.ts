@@ -143,10 +143,20 @@ export class DynamoDBHandler<T extends z.ZodTypeAny> {
     }
 
     try {
-      const response = await this.client.send(new ScanCommand(params));
-      return (response.Items ?? []).map((item) =>
-        this.schema.parse(unmarshall(item))
-      );
+      const allItems: Array<z.infer<T>> = [];
+      let lastKey: Record<string, any> | undefined;
+      do {
+        const response = await this.client.send(
+          new ScanCommand(
+            lastKey ? { ...params, ExclusiveStartKey: lastKey } : params
+          )
+        );
+        for (const item of response.Items ?? []) {
+          allItems.push(this.schema.parse(unmarshall(item)));
+        }
+        lastKey = response.LastEvaluatedKey;
+      } while (lastKey);
+      return allItems;
     } catch (error) {
       console.error("Error scanning DynamoDB:", error);
       throw error;

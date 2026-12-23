@@ -1,6 +1,8 @@
-import { useEffect, useState } from "react";
-import { getEpisodeDetail } from "../api/client";
+import { FormEvent, useEffect, useState } from "react";
+import { flagEpisodeAd, getEpisodeDetail } from "../api/client";
 import {
+  AdFlag,
+  AdFlagIssueType,
   AdInterval,
   AudioVariant,
   EpisodeDetail,
@@ -20,6 +22,7 @@ interface EpisodeDetailModalProps {
   item: FeedEpisodeItem | null;
   currentTrack: PlayerTrack | null;
   isPlaying: boolean;
+  isAdmin: boolean;
   actionBusy: boolean;
   onClose: () => void;
   onPlayTrack: (track: PlayerTrack, seekToSeconds?: number) => void;
@@ -34,6 +37,20 @@ const AD_TYPE_LABELS: Record<AdInterval["adType"], string> = {
   sponsor_mention: "Sponsor mention",
   unknown: "Ad break",
 };
+
+function parseTimestampToSeconds(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const val = Number(trimmed);
+    return Number.isFinite(val) && val >= 0 ? val : undefined;
+  }
+  const parts = trimmed.split(":").map((p) => Number(p.trim()));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return undefined;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return undefined;
+}
 
 function formatStatusName(status: string): string {
   const map: Record<string, string> = {
@@ -56,6 +73,7 @@ export function EpisodeDetailModal({
   item,
   currentTrack,
   isPlaying,
+  isAdmin,
   actionBusy,
   onClose,
   onPlayTrack,
@@ -66,6 +84,15 @@ export function EpisodeDetailModal({
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [selectedVariant, setSelectedVariant] = useState<AudioVariant>("clean");
+  const [flagTarget, setFlagTarget] = useState<number | "missed" | null>(null);
+  const [flagIssueType, setFlagIssueType] =
+    useState<AdFlagIssueType>("bad_boundaries");
+  const [flagTimestamp, setFlagTimestamp] = useState("");
+  const [flagNote, setFlagNote] = useState("");
+  const [flagSubmitting, setFlagSubmitting] = useState(false);
+  const [flagError, setFlagError] = useState<string | null>(null);
+  const [flagSuccess, setFlagSuccess] = useState<string | null>(null);
+  const [localFlags, setLocalFlags] = useState<AdFlag[]>([]);
 
   const status = (detail?.status ??
     item?.record?.status ??
@@ -76,8 +103,21 @@ export function EpisodeDetailModal({
     if (!item) {
       setDetail(null);
       setDetailError(null);
+      setFlagTarget(null);
+      setFlagNote("");
+      setFlagTimestamp("");
+      setFlagError(null);
+      setFlagSuccess(null);
+      setLocalFlags([]);
       return;
     }
+
+    setFlagTarget(null);
+    setFlagNote("");
+    setFlagTimestamp("");
+    setFlagError(null);
+    setFlagSuccess(null);
+    setLocalFlags([]);
 
     const isSameTrack = currentTrack?.episode_id === item.episode_id;
     const defaultVariant: AudioVariant = isSameTrack
@@ -100,7 +140,10 @@ export function EpisodeDetailModal({
 
     getEpisodeDetail(item.episode_id)
       .then((res) => {
-        if (!cancelled) setDetail(res);
+        if (!cancelled) {
+          setDetail(res);
+          setLocalFlags(res.ad_flags ?? []);
+        }
       })
       .catch((err) => {
         if (!cancelled) {
@@ -120,14 +163,11 @@ export function EpisodeDetailModal({
 
   useEffect(() => {
     if (!item) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", handleKey);
     return () => {
-      document.body.style.overflow = prevOverflow;
       window.removeEventListener("keydown", handleKey);
     };
   }, [item, onClose]);
@@ -184,6 +224,51 @@ export function EpisodeDetailModal({
       onSwitchVariant("original", startSeconds);
     } else {
       onPlayTrack(buildTrack("original"), startSeconds);
+    }
+  }
+
+  function openFlagForm(target: number | "missed") {
+    setFlagError(null);
+    setFlagSuccess(null);
+    setFlagNote("");
+    setFlagTimestamp("");
+    setFlagIssueType(target === "missed" ? "missed_ad" : "bad_boundaries");
+    setFlagTarget(target);
+  }
+
+  async function handleFlagSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!item || flagTarget === null || flagSubmitting) return;
+    setFlagSubmitting(true);
+    setFlagError(null);
+    setFlagSuccess(null);
+
+    try {
+      const parsedTs =
+        flagTarget === "missed" ? parseTimestampToSeconds(flagTimestamp) : undefined;
+      if (flagTarget === "missed" && flagTimestamp.trim() && parsedTs === undefined) {
+        setFlagError("Enter a valid time like 10:30 or seconds.");
+        setFlagSubmitting(false);
+        return;
+      }
+
+      const created = await flagEpisodeAd(item.episode_id, {
+        ...(typeof flagTarget === "number" ? { interval_index: flagTarget } : {}),
+        ...(parsedTs !== undefined ? { start_seconds: parsedTs } : {}),
+        issue_type: flagIssueType,
+        note: flagNote.trim(),
+      });
+      setLocalFlags((prev) => [...prev, created]);
+      setFlagTarget(null);
+      setFlagNote("");
+      setFlagTimestamp("");
+      setFlagSuccess("Flagged for review.");
+    } catch (err) {
+      setFlagError(
+        err instanceof Error ? err.message : "Could not submit ad flag."
+      );
+    } finally {
+      setFlagSubmitting(false);
     }
   }
 
@@ -332,7 +417,7 @@ export function EpisodeDetailModal({
                 <span className="meta-stat muted">{adsRemovedText}</span>
               )}
             </div>
-            {detail?.ad_extraction_model && (
+            {isAdmin && detail?.ad_extraction_model && (
               <p className="muted detail-hint">
                 Model: {detail.ad_extraction_model}
               </p>
@@ -349,8 +434,65 @@ export function EpisodeDetailModal({
                   Ad Intervals Removed
                   {adIntervals ? ` (${adIntervals.length})` : ""}
                 </span>
-                {loadingDetail && <span className="muted meta-stat">Loading...</span>}
+                <div className="detail-flag-header-actions">
+                  {loadingDetail && <span className="muted meta-stat">Loading...</span>}
+                  {hasCleanAudio && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => openFlagForm("missed")}
+                    >
+                      Report missed ad
+                    </button>
+                  )}
+                </div>
               </div>
+
+              {flagSuccess && <div className="banner banner-info">{flagSuccess}</div>}
+              {flagError && <div className="banner banner-error">{flagError}</div>}
+
+              {flagTarget === "missed" && (
+                <form onSubmit={handleFlagSubmit} className="flag-form stack">
+                  <div className="row-between">
+                    <span className="field-label">Report missed or bad ad</span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setFlagTarget(null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  <select
+                    value={flagIssueType}
+                    onChange={(e) => setFlagIssueType(e.target.value as AdFlagIssueType)}
+                    aria-label="Issue type"
+                  >
+                    <option value="missed_ad">Missed an ad</option>
+                    <option value="bad_boundaries">Ad cut boundaries wrong</option>
+                    <option value="other">Other issue</option>
+                  </select>
+                  <input
+                    type="text"
+                    placeholder="Timestamp (e.g. 10:30, optional)"
+                    value={flagTimestamp}
+                    onChange={(e) => setFlagTimestamp(e.target.value)}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Short note (sponsor or details)"
+                    value={flagNote}
+                    onChange={(e) => setFlagNote(e.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    className="btn btn-primary btn-sm"
+                    disabled={flagSubmitting}
+                  >
+                    {flagSubmitting ? "Submitting..." : "Submit report"}
+                  </button>
+                </form>
+              )}
 
               {detailError && (
                 <p className="error-text detail-hint">{detailError}</p>
@@ -371,6 +513,11 @@ export function EpisodeDetailModal({
                       1,
                       Math.round(ad.endSeconds - ad.startSeconds)
                     );
+                    const intervalFlags = localFlags.filter(
+                      (f) => f.interval_index === idx
+                    );
+                    const isFlaggingThis = flagTarget === idx;
+
                     return (
                       <div key={idx} className="ad-row">
                         <div className="row-between">
@@ -383,13 +530,22 @@ export function EpisodeDetailModal({
                               ({cutLength}s)
                             </span>
                           </div>
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            onClick={() => handleJumpToAdInterval(ad.startSeconds)}
-                          >
-                            Listen (Unedited)
-                          </button>
+                          <div className="ad-row-actions">
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => openFlagForm(idx)}
+                            >
+                              {intervalFlags.length > 0 ? "Flagged" : "Flag"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => handleJumpToAdInterval(ad.startSeconds)}
+                            >
+                              Listen (Unedited)
+                            </button>
+                          </div>
                         </div>
                         <div className="ad-tags">
                           <span className="badge badge-neutral">
@@ -403,8 +559,55 @@ export function EpisodeDetailModal({
                           <span className="muted meta-stat">
                             {ad.confidence} confidence
                           </span>
+                          {intervalFlags.length > 0 && (
+                            <span className="badge badge-processing">
+                              Flagged ({intervalFlags.length})
+                            </span>
+                          )}
                         </div>
                         {ad.reason && <p className="ad-reason">{ad.reason}</p>}
+
+                        {isFlaggingThis && (
+                          <form onSubmit={handleFlagSubmit} className="flag-form stack">
+                            <select
+                              value={flagIssueType}
+                              onChange={(e) =>
+                                setFlagIssueType(e.target.value as AdFlagIssueType)
+                              }
+                              aria-label="Issue type"
+                            >
+                              <option value="bad_boundaries">
+                                Cut started late or ended early
+                              </option>
+                              <option value="false_positive">
+                                Not an ad (false positive)
+                              </option>
+                              <option value="other">Other issue</option>
+                            </select>
+                            <input
+                              type="text"
+                              placeholder="Note (e.g. starts at 10:30)"
+                              value={flagNote}
+                              onChange={(e) => setFlagNote(e.target.value)}
+                            />
+                            <div className="row-between">
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                onClick={() => setFlagTarget(null)}
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="submit"
+                                className="btn btn-primary btn-sm"
+                                disabled={flagSubmitting}
+                              >
+                                {flagSubmitting ? "Saving..." : "Save flag"}
+                              </button>
+                            </div>
+                          </form>
+                        )}
                       </div>
                     );
                   })}

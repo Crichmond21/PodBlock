@@ -16,9 +16,11 @@ import {
 import {
   clearCachedMe,
   getCachedMe,
+  getLastPlayedTrack,
   getStoredTheme,
   getSystemTheme,
   saveCachedMe,
+  saveLastPlayedTrack,
   setStoredTheme,
   ThemePreference,
 } from "./utils/storage";
@@ -60,12 +62,14 @@ export function App() {
 
   const [currentTrack, setCurrentTrack] = useState<PlayerTrack | null>(null);
   const [playSignal, setPlaySignal] = useState(0);
+  const [playerExpanded, setPlayerExpanded] = useState(false);
   const [seekRequest, setSeekRequest] = useState<{
     seq: number;
     seconds: number;
   } | null>(null);
   const seekSeqRef = useRef(0);
   const [isPlaying, setIsPlaying] = useState(false);
+  const restoredTrackForUserRef = useRef<string | null>(null);
 
   const effectiveTheme = manualTheme ?? systemTheme;
 
@@ -102,7 +106,9 @@ export function App() {
     setCurrentTrack(null);
     setDetailEpisodeId(null);
     setFallbackDetailItem(null);
+    setPlayerExpanded(false);
     setIsPlaying(false);
+    restoredTrackForUserRef.current = null;
     setTab("feed");
   }, []);
 
@@ -253,6 +259,28 @@ export function App() {
     ? (feedItems.find((entry) => entry.episode_id === detailEpisodeId) ??
         fallbackDetailItem)
     : null;
+
+  useEffect(() => {
+    if (!me?.user_id) return;
+    if (restoredTrackForUserRef.current === me.user_id) return;
+    restoredTrackForUserRef.current = me.user_id;
+    setCurrentTrack((prev) => prev ?? getLastPlayedTrack(me.user_id));
+  }, [me?.user_id]);
+
+  useEffect(() => {
+    if (!me?.user_id || restoredTrackForUserRef.current !== me.user_id) return;
+    saveLastPlayedTrack(me.user_id, currentTrack);
+  }, [currentTrack, me?.user_id]);
+
+  const hasOpenOverlay = Boolean(activeDetailItem) || playerExpanded;
+  useEffect(() => {
+    if (!hasOpenOverlay) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [hasOpenOverlay]);
 
   const themeButtonLabel = effectiveTheme === "dark" ? "Light" : "Dark";
 
@@ -458,6 +486,7 @@ export function App() {
         item={activeDetailItem}
         currentTrack={currentTrack}
         isPlaying={isPlaying}
+        isAdmin={me.role === "admin"}
         actionBusy={
           activeDetailItem
             ? Boolean(actionBusyMap[activeDetailItem.episode_id])
@@ -478,13 +507,11 @@ export function App() {
         track={currentTrack}
         playSignal={playSignal}
         seekRequest={seekRequest}
+        expanded={playerExpanded}
+        onExpandedChange={setPlayerExpanded}
         onPlayingChange={setIsPlaying}
         onSwitchVariant={(variant) => handleSwitchVariant(variant)}
         onOpenDetails={handleOpenCurrentTrackDetails}
-        onClose={() => {
-          setCurrentTrack(null);
-          setIsPlaying(false);
-        }}
       />
     </div>
   );

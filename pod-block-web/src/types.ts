@@ -131,10 +131,40 @@ export interface AdInterval {
   reason: string;
 }
 
+export type AdFlagIssueType =
+  | "missed_ad"
+  | "false_positive"
+  | "bad_boundaries"
+  | "other";
+
+export interface AdFlag {
+  flag_id: string;
+  user_id: string;
+  user_email?: string;
+  interval_index?: number;
+  start_seconds?: number;
+  end_seconds?: number;
+  sponsor?: string;
+  issue_type: AdFlagIssueType;
+  note: string;
+  created_at: string;
+}
+
+export interface FlaggedEpisodeSummary {
+  episode_id: string;
+  podcast_id: string;
+  podcast_title: string;
+  title: string;
+  ad_extraction_model: string | null;
+  latest_flagged_at: string;
+  flags: AdFlag[];
+}
+
 export interface EpisodeDetail extends EpisodeSummary {
   mp3_rss_link: string;
   ad_intervals: AdInterval[] | null;
   ad_extraction_model: string | null;
+  ad_flags?: AdFlag[];
   original_audio_available: boolean;
 }
 

@@ -2,10 +2,13 @@ import { APIGatewayProxyEventV2 } from "aws-lambda";
 import {
     ApproveUserAdminHandler,
     InviteUserAdminHandler,
+    ListFlagsAdminHandler,
     ListUsersAdminHandler,
+    ResolveFlagAdminHandler,
     RevokeUserAdminHandler,
 } from "../restHandlers/admin.handler";
 import {
+    FlagEpisodeAdHandler,
     GetEpisodeAudioHandler,
     GetEpisodeStatusHandler,
     ListPodcastEpisodesHandler,
@@ -41,6 +44,7 @@ function getRestHandler(): RestHandler {
         apiRestHandler.register(GetEpisodeStatusHandler);
         apiRestHandler.register(ProcessEpisodeHandler);
         apiRestHandler.register(GetEpisodeAudioHandler);
+        apiRestHandler.register(FlagEpisodeAdHandler);
 
         apiRestHandler.register(SearchPodcastsHandler);
         apiRestHandler.register(FetchPodcastFeedHandler);
@@ -49,6 +53,8 @@ function getRestHandler(): RestHandler {
         apiRestHandler.register(InviteUserAdminHandler);
         apiRestHandler.register(ApproveUserAdminHandler);
         apiRestHandler.register(RevokeUserAdminHandler);
+        apiRestHandler.register(ListFlagsAdminHandler);
+        apiRestHandler.register(ResolveFlagAdminHandler);
     }
     return apiRestHandler;
 }

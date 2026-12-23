@@ -1,8 +1,9 @@
 import { GetObjectCommand, HeadObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { randomUUID } from "crypto";
 import { z } from "zod";
-import { AdInterval, Episode } from "../types/episode";
+import { AdFlag, AdFlagIssueTypeSchema, AdInterval, Episode } from "../types/episode";
 import { DynamoDBHandler } from "../utils/dynamoDBHandler";
 import { computeDeterministicEpisodeId } from "../utils/episodeId";
 import { consumeDailyProcessingQuota } from "../utils/rateLimiter";
@@ -97,16 +98,28 @@ export function toEpisodeSummary(episode: z.infer<typeof Episode>) {
 
 export function toEpisodeDetail(
     episode: z.infer<typeof Episode>,
-    fallbackAdIntervals?: AdInterval[] | null
+    fallbackAdIntervals?: AdInterval[] | null,
+    options: { includeAdminFields?: boolean; viewerUserId?: string } = {}
 ) {
     const adIntervals =
         episode.ad_intervals ?? fallbackAdIntervals ?? null;
+    const includeAdmin = options.includeAdminFields === true;
+    const rawFlags = episode.ad_flags ?? [];
+    const visibleFlags = includeAdmin
+        ? rawFlags
+        : options.viewerUserId
+          ? rawFlags.filter((f) => f.user_id === options.viewerUserId)
+          : [];
+
     return {
         ...toEpisodeSummary(episode),
         ad_count: adIntervals ? adIntervals.length : null,
         mp3_rss_link: episode.mp3_rss_link,
         ad_intervals: adIntervals,
-        ad_extraction_model: episode.ad_extraction_model ?? null,
+        ad_extraction_model: includeAdmin
+            ? (episode.ad_extraction_model ?? null)
+            : null,
+        ad_flags: visibleFlags,
         original_audio_available: Boolean(episode.path_to_s3),
     };
 }
@@ -207,7 +220,10 @@ export const GetEpisodeStatusHandler: apiCallHandler = {
 
             return jsonResponse(
                 200,
-                toEpisodeDetail(episode, fallbackIntervals)
+                toEpisodeDetail(episode, fallbackIntervals, {
+                    includeAdminFields: ctx.auth?.role === "admin",
+                    viewerUserId: ctx.auth?.user_id,
+                })
             );
         } catch (error) {
             console.error("Error getting episode status:", error);
@@ -309,6 +325,9 @@ export function createProcessEpisodeHandler(deps: {
                     date_published: data.date_published,
                     mp3_rss_link: data.mp3_rss_link,
                     extraction_status: transactionStatus.Pending,
+                    ...(existing?.ad_flags?.length
+                        ? { ad_flags: existing.ad_flags }
+                        : {}),
                     created_at: existing?.created_at ?? now,
                     updated_at: now,
                 };
@@ -484,3 +503,85 @@ export function createGetEpisodeAudioHandler(deps: {
 }
 
 export const GetEpisodeAudioHandler: apiCallHandler = createGetEpisodeAudioHandler();
+
+const FlagEpisodeAdBodySchema = z.object({
+    interval_index: z.number().int().nonnegative().optional(),
+    start_seconds: z.number().nonnegative().optional(),
+    end_seconds: z.number().positive().optional(),
+    issue_type: AdFlagIssueTypeSchema.default("bad_boundaries"),
+    note: z.string().trim().max(500).default(""),
+});
+
+export function createFlagEpisodeAdHandler(deps: {
+    episodeDb?: Pick<DynamoDBHandler<typeof Episode>, "read" | "updateFields">;
+    nowIso?: () => string;
+    newFlagId?: () => string;
+} = {}): apiCallHandler {
+    const db = deps.episodeDb ?? episodeDb;
+    const nowIso = deps.nowIso ?? (() => new Date().toISOString());
+    const newFlagId = deps.newFlagId ?? (() => randomUUID().slice(0, 12));
+
+    return {
+        path: "/episodes/{episodeId}/flags",
+        method: "POST",
+        handle: async (ctx: ApiRequestContext) => {
+            try {
+                const episodeId = ctx.pathParams.episodeId;
+                if (!episodeId) {
+                    return jsonResponse(400, { message: "Missing episodeId path parameter" });
+                }
+
+                const parsed = FlagEpisodeAdBodySchema.safeParse(ctx.body ?? {});
+                if (!parsed.success) {
+                    return jsonResponse(400, {
+                        message: "Invalid ad flag payload",
+                        errors: parsed.error.issues,
+                    });
+                }
+
+                const episode = await db.read({ episode_guid: episodeId });
+                if (!episode) {
+                    return jsonResponse(404, { message: "Episode not found" });
+                }
+
+                const { interval_index, issue_type, note } = parsed.data;
+                const matchedInterval =
+                    interval_index !== undefined && episode.ad_intervals
+                        ? episode.ad_intervals[interval_index]
+                        : undefined;
+
+                const startSeconds =
+                    parsed.data.start_seconds ?? matchedInterval?.startSeconds;
+                const endSeconds =
+                    parsed.data.end_seconds ?? matchedInterval?.endSeconds;
+                const sponsor = matchedInterval?.sponsor;
+
+                const newFlag: AdFlag = {
+                    flag_id: newFlagId(),
+                    user_id: ctx.auth!.user_id,
+                    user_email: ctx.auth!.email,
+                    ...(interval_index !== undefined ? { interval_index } : {}),
+                    ...(startSeconds !== undefined ? { start_seconds: startSeconds } : {}),
+                    ...(endSeconds !== undefined ? { end_seconds: endSeconds } : {}),
+                    ...(sponsor ? { sponsor } : {}),
+                    issue_type,
+                    note,
+                    created_at: nowIso(),
+                };
+
+                const nextFlags = [...(episode.ad_flags ?? []), newFlag];
+                await db.updateFields(
+                    { episode_guid: episodeId },
+                    { ad_flags: nextFlags, updated_at: newFlag.created_at }
+                );
+
+                return jsonResponse(201, { flag: newFlag });
+            } catch (error) {
+                console.error("Error flagging episode ad section:", error);
+                return jsonResponse(500, { message: "Internal Server Error" });
+            }
+        },
+    };
+}
+
+export const FlagEpisodeAdHandler: apiCallHandler = createFlagEpisodeAdHandler();

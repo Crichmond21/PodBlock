@@ -22,6 +22,7 @@ import {
   getAutoQueuedIdsForToday,
   getCachedFeedItems,
   getCachedSubscriptions,
+  getSavedPlaybackPosition,
   markAutoQueuedIdsForToday,
   saveCachedFeedItems,
   saveCachedSubscriptions,
@@ -116,14 +117,22 @@ export function EpisodeFeed({
 
   useEffect(() => {
     onItemsSync?.(items);
-  }, [items, onItemsSync]);
+    if (items.length > 0) {
+      saveCachedFeedItems(userId, items);
+    }
+  }, [items, onItemsSync, userId]);
+
+  useEffect(() => {
+    autoQueueRanRef.current = false;
+  }, [subscriptionsVersion, userId]);
 
   useEffect(() => {
     onActionBusyChange?.(actionBusy);
   }, [actionBusy, onActionBusyChange]);
 
-  const runAutoQueue = useCallback(async (feedItems: FeedEpisodeItem[]) => {
-    const alreadyQueuedToday = getAutoQueuedIdsForToday();
+  const runAutoQueue = useCallback(
+    async (feedItems: FeedEpisodeItem[]) => {
+      const alreadyQueuedToday = getAutoQueuedIdsForToday(userId);
     const now = Date.now();
     const seenPodcasts = new Set<string>();
     const candidates: FeedEpisodeItem[] = [];
@@ -188,9 +197,9 @@ export function EpisodeFeed({
     }
 
     if (queuedIds.length > 0) {
-      markAutoQueuedIdsForToday(queuedIds);
+      markAutoQueuedIdsForToday(userId, queuedIds);
     }
-  }, []);
+  }, [userId]);
 
   const loadFeed = useCallback(
     async (isManualRefresh = false) => {
@@ -420,6 +429,20 @@ export function EpisodeFeed({
             const adsText = isReady
               ? formatAdsRemoved(rec?.ads_removed_seconds, rec?.ad_count)
               : "";
+            const savedPosSec = isReady
+              ? getSavedPlaybackPosition(
+                  item.episode_id,
+                  isCurrent ? currentTrack.variant : "clean"
+                )
+              : 0;
+            const totalCleanSec = rec?.clean_audio_duration_seconds ?? null;
+            const remainingLabel =
+              isReady &&
+              savedPosSec > 30 &&
+              totalCleanSec !== null &&
+              totalCleanSec - savedPosSec > 15
+                ? `${formatDuration(totalCleanSec - savedPosSec)} left`
+                : null;
             const descText = stripHtml(item.description);
 
             return (
@@ -460,7 +483,8 @@ export function EpisodeFeed({
                       <>
                         <span className="badge badge-ready">Ready</span>
                         <span className="meta-stat">
-                          {formatDuration(rec?.clean_audio_duration_seconds)}
+                          {remainingLabel ??
+                            formatDuration(rec?.clean_audio_duration_seconds)}
                         </span>
                         {adsText && (
                           <span className="meta-stat muted">{adsText}</span>

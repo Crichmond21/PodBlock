@@ -107,6 +107,19 @@ export function clearTokens(): void {
   }
 }
 
+export function hasCachedSession(): boolean {
+  return getCachedTokens() !== null;
+}
+
+const AUTH_REJECT_CODES = new Set([
+  "NotAuthorizedException",
+  "UserNotFoundException",
+  "UserNotConfirmedException",
+  "ResourceNotFoundException",
+  "InvalidParameterException",
+  "RefreshTokenExpiredException",
+]);
+
 interface AuthenticationResult {
   IdToken?: string;
   AccessToken?: string;
@@ -237,8 +250,10 @@ export async function refreshAuthTokens(): Promise<StoredAuthTokens | null> {
       };
       saveTokens(updated);
       return updated;
-    } catch {
-      clearTokens();
+    } catch (err) {
+      if (err instanceof CognitoError && AUTH_REJECT_CODES.has(err.code)) {
+        clearTokens();
+      }
       return null;
     }
   })().finally(() => {

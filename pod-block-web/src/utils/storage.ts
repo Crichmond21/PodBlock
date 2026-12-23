@@ -1,10 +1,18 @@
-import { AudioVariant, FeedEpisodeItem, MeResponse, SavedPodcast } from "../types";
+import {
+  AudioVariant,
+  FeedEpisodeItem,
+  MeResponse,
+  PlayerTrack,
+  SavedPodcast,
+} from "../types";
 
 export type ThemePreference = "light" | "dark";
 
 const THEME_KEY = "podblock_theme";
+const SPEED_KEY = "podblock_playback_speed";
 const ME_CACHE_KEY = "podblock_cache_me";
 const POSITION_PREFIX = "podblock_pos_";
+const TRACK_CACHE_PREFIX = "podblock_last_track_";
 const AUTOQUEUE_PREFIX = "podblock_autoqueue_";
 const SUBS_CACHE_PREFIX = "podblock_cache_subs_";
 const FEED_CACHE_PREFIX = "podblock_cache_feed_";
@@ -151,8 +159,8 @@ export function getUtcDateKey(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-export function getAutoQueuedIdsForToday(): Set<string> {
-  const key = `${AUTOQUEUE_PREFIX}${getUtcDateKey()}`;
+export function getAutoQueuedIdsForToday(userId: string): Set<string> {
+  const key = `${AUTOQUEUE_PREFIX}${userId}_${getUtcDateKey()}`;
   try {
     const raw = localStorage.getItem(key);
     if (!raw) return new Set();
@@ -163,13 +171,79 @@ export function getAutoQueuedIdsForToday(): Set<string> {
   }
 }
 
-export function markAutoQueuedIdsForToday(ids: string[]): void {
+export function markAutoQueuedIdsForToday(userId: string, ids: string[]): void {
   if (ids.length === 0) return;
-  const key = `${AUTOQUEUE_PREFIX}${getUtcDateKey()}`;
+  const key = `${AUTOQUEUE_PREFIX}${userId}_${getUtcDateKey()}`;
   try {
-    const existing = getAutoQueuedIdsForToday();
+    const existing = getAutoQueuedIdsForToday(userId);
     for (const id of ids) existing.add(id);
     localStorage.setItem(key, JSON.stringify(Array.from(existing)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getStoredPlaybackSpeed(): number {
+  try {
+    const raw = localStorage.getItem(SPEED_KEY);
+    if (!raw) return 1;
+    const val = Number(raw);
+    return Number.isFinite(val) && val >= 0.5 && val <= 3 ? val : 1;
+  } catch {
+    return 1;
+  }
+}
+
+export function setStoredPlaybackSpeed(speed: number): void {
+  try {
+    localStorage.setItem(SPEED_KEY, String(speed));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getLastPlayedTrack(userId: string): PlayerTrack | null {
+  try {
+    const raw = localStorage.getItem(`${TRACK_CACHE_PREFIX}${userId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PlayerTrack>;
+    if (
+      typeof parsed.episode_id === "string" &&
+      typeof parsed.podcast_id === "string" &&
+      typeof parsed.title === "string"
+    ) {
+      return {
+        episode_id: parsed.episode_id,
+        podcast_id: parsed.podcast_id,
+        podcast_title: parsed.podcast_title ?? "",
+        podcast_image_url: parsed.podcast_image_url ?? "",
+        title: parsed.title,
+        duration_seconds:
+          typeof parsed.duration_seconds === "number"
+            ? parsed.duration_seconds
+            : null,
+        variant: parsed.variant === "original" ? "original" : "clean",
+        mp3_rss_link: parsed.mp3_rss_link,
+        has_clean_audio: parsed.has_clean_audio,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveLastPlayedTrack(
+  userId: string,
+  track: PlayerTrack | null
+): void {
+  try {
+    const key = `${TRACK_CACHE_PREFIX}${userId}`;
+    if (!track) {
+      localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(key, JSON.stringify(track));
+    }
   } catch {
     // ignore storage errors
   }

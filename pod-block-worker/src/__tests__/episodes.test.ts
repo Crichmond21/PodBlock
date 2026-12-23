@@ -1,5 +1,10 @@
 import { processDlqEvent, parseDlqRecord } from "../entries/dlq";
 import {
+    createListFlagsAdminHandler,
+    createResolveFlagAdminHandler,
+} from "../restHandlers/admin.handler";
+import {
+    createFlagEpisodeAdHandler,
     createGetEpisodeAudioHandler,
     createProcessEpisodeHandler,
     isEpisodeInProgressStale,
@@ -236,5 +241,133 @@ describe("ProcessEpisodeHandler stale retry & DLQ handler", () => {
                 updated_at: "2026-12-23T12:00:00.000Z",
             }
         );
+    });
+});
+
+describe("Episode ad flagging & role visibility", () => {
+    it("hides ad_extraction_model and other users flags from non-admin viewers", () => {
+        const ep = {
+            episode_guid: "ep-1",
+            raw_guid: "raw-1",
+            podcast_id: "pod-1",
+            title: "Ep",
+            description: "",
+            date_published: "2026-12-23T10:00:00.000Z",
+            mp3_rss_link: "https://cdn.example.com/ep1.mp3",
+            extraction_status: transactionStatus.Completed,
+            ad_extraction_model: "us.amazon.nova-lite-v1:0",
+            ad_flags: [
+                {
+                    flag_id: "f1",
+                    user_id: "u-1",
+                    issue_type: "bad_boundaries" as const,
+                    note: "cut short",
+                    created_at: "2026-12-23T11:00:00.000Z",
+                },
+                {
+                    flag_id: "f2",
+                    user_id: "u-2",
+                    issue_type: "missed_ad" as const,
+                    note: "missed read",
+                    created_at: "2026-12-23T11:05:00.000Z",
+                },
+            ],
+        };
+
+        const userDetail = toEpisodeDetail(ep, null, {
+            includeAdminFields: false,
+            viewerUserId: "u-1",
+        });
+        expect(userDetail.ad_extraction_model).toBeNull();
+        expect(userDetail.ad_flags.map((f) => f.flag_id)).toEqual(["f1"]);
+
+        const adminDetail = toEpisodeDetail(ep, null, {
+            includeAdminFields: true,
+            viewerUserId: "admin-1",
+        });
+        expect(adminDetail.ad_extraction_model).toBe("us.amazon.nova-lite-v1:0");
+        expect(adminDetail.ad_flags).toHaveLength(2);
+    });
+
+    it("flags an interval and allows admins to list & resolve flags", async () => {
+        const episode = {
+            episode_guid: "ep-1",
+            raw_guid: "raw-1",
+            podcast_id: "pod-1",
+            podcast_title: "Show",
+            title: "Ep 1",
+            description: "",
+            date_published: "2026-12-23T10:00:00.000Z",
+            mp3_rss_link: "https://cdn.example.com/ep1.mp3",
+            extraction_status: transactionStatus.Completed,
+            ad_intervals: [
+                {
+                    startSeconds: 100,
+                    endSeconds: 200,
+                    confidence: "high" as const,
+                    adType: "host_read" as const,
+                    sponsor: "Acme",
+                    reason: "Host read",
+                },
+            ],
+            ad_flags: [] as any[],
+        };
+
+        const updateFields = jest.fn().mockImplementation(async (_k, updates, removeAttrs) => {
+            if (removeAttrs?.includes("ad_flags")) {
+                episode.ad_flags = [];
+            } else if (updates.ad_flags) {
+                episode.ad_flags = updates.ad_flags;
+            }
+        });
+
+        const flagHandler = createFlagEpisodeAdHandler({
+            episodeDb: { read: jest.fn().mockResolvedValue(episode), updateFields },
+            nowIso: () => "2026-12-23T12:00:00.000Z",
+            newFlagId: () => "flag-abc",
+        });
+
+        const flagRes = await flagHandler.handle({
+            method: "POST",
+            path: "/episodes/ep-1/flags",
+            pathParams: { episodeId: "ep-1" },
+            auth: { user_id: "u-1", email: "u1@example.com", role: "user", status: "approved" },
+            body: {
+                interval_index: 0,
+                issue_type: "bad_boundaries",
+                note: "Starts 15s early",
+            },
+        });
+        expect(flagRes.statusCode).toBe(201);
+        expect(JSON.parse(flagRes.body!).flag).toMatchObject({
+            flag_id: "flag-abc",
+            sponsor: "Acme",
+            start_seconds: 100,
+            end_seconds: 200,
+        });
+
+        const listHandler = createListFlagsAdminHandler({
+            scanAll: jest.fn().mockResolvedValue([episode]),
+        });
+        const listRes = await listHandler.handle({
+            method: "GET",
+            path: "/admin/flags",
+            pathParams: {},
+        });
+        expect(listRes.statusCode).toBe(200);
+        expect(JSON.parse(listRes.body!).items).toHaveLength(1);
+
+        const resolveHandler = createResolveFlagAdminHandler({
+            read: jest.fn().mockResolvedValue(episode),
+            updateFields,
+        });
+        const resolveRes = await resolveHandler.handle({
+            method: "DELETE",
+            path: "/admin/episodes/ep-1/flags/flag-abc",
+            pathParams: { episodeId: "ep-1", flagId: "flag-abc" },
+        });
+        expect(resolveRes.statusCode).toBe(200);
+        expect(JSON.parse(resolveRes.body!).remaining_flags).toEqual([]);
+        expect(episode.ad_flags).toEqual([]);
     });
 });

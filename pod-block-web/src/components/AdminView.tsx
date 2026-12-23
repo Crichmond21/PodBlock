@@ -2,10 +2,18 @@ import { FormEvent, useEffect, useState } from "react";
 import {
   approveAdminUser,
   inviteAdminUser,
+  listAdminFlags,
   listAdminUsers,
+  resolveAdminFlag,
   revokeAdminUser,
 } from "../api/client";
-import { AdminUser, MeResponse, UserRole } from "../types";
+import {
+  AdminUser,
+  FlaggedEpisodeSummary,
+  MeResponse,
+  UserRole,
+} from "../types";
+import { formatDuration, formatRelativeDate } from "../utils/format";
 
 interface AdminViewProps {
   me: MeResponse;
@@ -13,7 +21,12 @@ interface AdminViewProps {
 
 export function AdminView({ me }: AdminViewProps) {
   const [users, setUsers] = useState<AdminUser[]>([]);
+  const [flaggedEpisodes, setFlaggedEpisodes] = useState<FlaggedEpisodeSummary[]>(
+    []
+  );
   const [loading, setLoading] = useState(true);
+  const [loadingFlags, setLoadingFlags] = useState(true);
+  const [busyFlagIds, setBusyFlagIds] = useState<Record<string, boolean>>({});
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<UserRole>("user");
   const [inviting, setInviting] = useState(false);
@@ -39,6 +52,20 @@ export function AdminView({ me }: AdminViewProps) {
         }
       } finally {
         if (active) setLoading(false);
+      }
+    })();
+    (async () => {
+      try {
+        const flagItems = await listAdminFlags();
+        if (active) setFlaggedEpisodes(flagItems);
+      } catch (err) {
+        if (active) {
+          setError(
+            err instanceof Error ? err.message : "Failed to load ad flags."
+          );
+        }
+      } finally {
+        if (active) setLoadingFlags(false);
       }
     })();
     return () => {
@@ -96,6 +123,27 @@ export function AdminView({ me }: AdminViewProps) {
     }
   }
 
+  async function handleResolveFlag(episodeId: string, flagId: string) {
+    setBusyFlagIds((prev) => ({ ...prev, [flagId]: true }));
+    setError(null);
+    try {
+      const remaining = await resolveAdminFlag(episodeId, flagId);
+      setFlaggedEpisodes((prev) =>
+        prev
+          .map((ep) =>
+            ep.episode_id === episodeId ? { ...ep, flags: remaining } : ep
+          )
+          .filter((ep) => ep.flags.length > 0)
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to resolve ad flag."
+      );
+    } finally {
+      setBusyFlagIds((prev) => ({ ...prev, [flagId]: false }));
+    }
+  }
+
   return (
     <div className="stack">
       {error && (
@@ -130,6 +178,74 @@ export function AdminView({ me }: AdminViewProps) {
             {inviting ? "Inviting..." : "Invite"}
           </button>
         </form>
+      </section>
+
+      <section className="card stack">
+        <h2 className="section-title">
+          Flagged Ad Reviews ({flaggedEpisodes.reduce((n, e) => n + e.flags.length, 0)})
+        </h2>
+        {loadingFlags ? (
+          <p className="muted">Loading flagged sections...</p>
+        ) : flaggedEpisodes.length === 0 ? (
+          <p className="muted">No flagged ad sections right now.</p>
+        ) : (
+          <div className="list">
+            {flaggedEpisodes.map((ep) => (
+              <div key={ep.episode_id} className="ad-row">
+                <div>
+                  <div className="sub-title">{ep.title}</div>
+                  <div className="muted sub-author">
+                    {ep.podcast_title}
+                    {ep.ad_extraction_model ? ` · ${ep.ad_extraction_model}` : ""}
+                  </div>
+                </div>
+                {ep.flags.map((flag) => {
+                  const isBusy = Boolean(busyFlagIds[flag.flag_id]);
+                  const timeLabel =
+                    flag.start_seconds !== undefined && flag.end_seconds !== undefined
+                      ? `${formatDuration(flag.start_seconds)} – ${formatDuration(flag.end_seconds)}`
+                      : flag.start_seconds !== undefined
+                        ? `@ ${formatDuration(flag.start_seconds)}`
+                        : null;
+                  return (
+                    <div key={flag.flag_id} className="flag-review-item">
+                      <div className="row-between">
+                        <div className="ad-tags">
+                          <span className="badge badge-processing">
+                            {flag.issue_type.replace("_", " ")}
+                          </span>
+                          {timeLabel && (
+                            <span className="ad-time">{timeLabel}</span>
+                          )}
+                          {flag.sponsor && (
+                            <span className="badge badge-neutral">
+                              {flag.sponsor}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={isBusy}
+                          onClick={() =>
+                            void handleResolveFlag(ep.episode_id, flag.flag_id)
+                          }
+                        >
+                          {isBusy ? "..." : "Resolve"}
+                        </button>
+                      </div>
+                      {flag.note && <p className="ad-reason">{flag.note}</p>}
+                      <div className="muted meta-stat">
+                        {flag.user_email ?? flag.user_id} ·{" "}
+                        {formatRelativeDate(flag.created_at)}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+        )}
       </section>
 
       <section className="card stack">

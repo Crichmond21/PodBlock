@@ -94,6 +94,11 @@ functions:
           authorizer:
             name: cognitoJwt
       - httpApi:
+          method: post
+          path: /episodes/{episodeId}/flags
+          authorizer:
+            name: cognitoJwt
+      - httpApi:
           method: get
           path: /podcasts/search
           authorizer:
@@ -121,6 +126,16 @@ functions:
       - httpApi:
           method: post
           path: /admin/users/{userId}/revoke
+          authorizer:
+            name: cognitoJwt
+      - httpApi:
+          method: get
+          path: /admin/flags
+          authorizer:
+            name: cognitoJwt
+      - httpApi:
+          method: delete
+          path: /admin/episodes/{episodeId}/flags/{flagId}
           authorizer:
             name: cognitoJwt
 
@@ -268,7 +283,9 @@ resources:
                   Action:
                     - dynamodb:GetItem
                     - dynamodb:PutItem
+                    - dynamodb:UpdateItem
                     - dynamodb:Query
+                    - dynamodb:Scan
                   Resource:
                     - !GetAtt Episode.Arn
                     - !Join

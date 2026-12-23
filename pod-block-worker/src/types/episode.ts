@@ -36,6 +36,30 @@ export const AdExtractionResultSchema = z.object({
 
 export type AdExtractionResult = z.infer<typeof AdExtractionResultSchema>;
 
+export const AdFlagIssueTypeSchema = z.enum([
+    "missed_ad",
+    "false_positive",
+    "bad_boundaries",
+    "other",
+]);
+
+export type AdFlagIssueType = z.infer<typeof AdFlagIssueTypeSchema>;
+
+export const AdFlagSchema = z.object({
+    flag_id: z.string().min(1),
+    user_id: z.string().min(1),
+    user_email: z.string().optional(),
+    interval_index: z.number().int().nonnegative().optional(),
+    start_seconds: z.number().nonnegative().optional(),
+    end_seconds: z.number().positive().optional(),
+    sponsor: z.string().optional(),
+    issue_type: AdFlagIssueTypeSchema.default("bad_boundaries"),
+    note: z.string().max(500).default(""),
+    created_at: z.string().datetime(),
+});
+
+export type AdFlag = z.infer<typeof AdFlagSchema>;
+
 export const AudioKeepSegmentSchema = z.object({
     startSeconds: z.number().nonnegative(),
     endSeconds: z.number().positive(),
@@ -94,6 +118,7 @@ export const Episode = z.object({
         inputTokens: z.number().int().nonnegative(),
         outputTokens: z.number().int().nonnegative()
     }).optional(),
+    ad_flags: z.array(AdFlagSchema).optional(),
 
     // Clean audio stitching fields
     clean_audio_s3_path: z.string().optional(),
