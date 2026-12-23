@@ -81,13 +81,15 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.dataset.theme = effectiveTheme;
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) {
-      meta.setAttribute(
-        "content",
-        effectiveTheme === "dark" ? "#0f1115" : "#ffffff"
-      );
+    document.documentElement.style.colorScheme = effectiveTheme;
+    const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
+    if (colorSchemeMeta) {
+      colorSchemeMeta.setAttribute("content", effectiveTheme);
     }
+    const themeColor = effectiveTheme === "dark" ? "#0f1115" : "#fafafa";
+    document
+      .querySelectorAll('meta[name="theme-color"]')
+      .forEach((meta) => meta.setAttribute("content", themeColor));
   }, [effectiveTheme]);
 
   const handleSignOut = useCallback(() => {

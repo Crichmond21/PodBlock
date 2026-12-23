@@ -12,8 +12,8 @@ export default defineConfig({
         name: "PodBlock",
         short_name: "PodBlock",
         description: "Ad-free podcast feed and player",
-        theme_color: "#ffffff",
-        background_color: "#ffffff",
+        theme_color: "#0f1115",
+        background_color: "#0f1115",
         display: "standalone",
         start_url: "/",
         icons: [
