@@ -135,10 +135,21 @@ const AD_INTERVALS_JSON_SCHEMA = {
     additionalProperties: false,
 };
 
+function formatSegmentTimestamp(seconds: number): string {
+    const total = Math.max(0, Math.floor(seconds));
+    const hrs = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    if (hrs > 0) {
+        return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+    }
+    return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
 /**
- * Formats transcript segments as `#id: text` into overlapping windows bounded by
- * character count. Using integer segment IDs prevents timestamp drift/hallucination
- * and cuts input token count.
+ * Formats transcript segments as `#id [timestamp]: text` into overlapping windows bounded by
+ * character count. Using integer segment IDs prevents timestamp drift/hallucination while
+ * timestamps allow direct alignment with show chapter markers in the episode description.
  */
 export function buildTranscriptWindows(
     transcription: NormalizedTranscription,
@@ -160,7 +171,9 @@ export function buildTranscriptWindows(
 
     for (const seg of segments) {
         segmentsById.set(seg.id, seg);
-        formattedLines.push(`#${seg.id}: ${seg.text.trim()}`);
+        formattedLines.push(
+            `#${seg.id} [${formatSegmentTimestamp(seg.start)}]: ${seg.text.trim()}`
+        );
     }
 
     const windows: TranscriptWindow[] = [];
@@ -229,6 +242,7 @@ export interface NormalizeAdIntervalsOptions {
     minDurationSeconds?: number;
     minConfidence?: AdInterval["confidence"];
     podcastTitle?: string;
+    requireSponsorForNonDynamic?: boolean;
 }
 
 /**
@@ -277,6 +291,13 @@ export function normalizeAndMergeAdIntervals(
         }
 
         const sponsor = normalizeSponsorName(item.sponsor);
+        if (
+            opts.requireSponsorForNonDynamic &&
+            !sponsor &&
+            item.adType !== "dynamic_insertion"
+        ) {
+            continue;
+        }
         if (
             normalizedShowTitle &&
             sponsor &&
@@ -336,23 +357,24 @@ function buildPrompts(
     podcastTitle?: string,
     episodeTitle?: string,
     episodeDescription?: string,
-    repairError?: string
+    repairError?: string,
+    jsonOnlyFallback: boolean = false
 ): { system: string; user: string } {
     const system = [
         "You are a conservative, high-precision podcast audio editor detecting commercial advertisements to remove from episode audio.",
         "Precision matters more than recall: false positives delete genuine episode conversation. Many podcast episodes contain ZERO ads—returning an empty `ad_intervals` array is normal and expected when no ads appear.",
-        "Each line begins with a segment ID like `#123: ...`.",
-        "ONLY mark segments that are unambiguous paid sponsorships, dynamically inserted commercials, host-read ad spots, or explicit commercial promo reads that contain a clear call-to-action (CTA) or unmistakable third-party commercial pitch (such as a website URL like brand.com/show, promo/discount code, purchase/free-trial/download/visit instruction, or explicit 'sponsored by' / 'brought to you by' commercial message).",
-        "If an interval has NO clear spoken commercial call-to-action (CTA) or identifiable commercial advertiser pitch, omit it.",
+        "Each line begins with `#id [timestamp]: text`.",
+        "ONLY mark segments that are unambiguous paid sponsorships, dynamically inserted commercials, host-read ad spots, or explicit commercial promo reads that contain a clear commercial call-to-action (CTA) or unmistakable third-party commercial pitch (such as a spoken website URL like brand.com/show, promo/discount code, purchase/free-trial/download/visit instruction, or explicit 'sponsored by' / 'brought to you by' commercial message).",
+        "If an interval has NO clear spoken commercial call-to-action (CTA) or concrete advertiser pitch, omit it. Every `host_read`, `promo`, or `sponsor_mention` MUST identify a real commercial brand/product/external show in `sponsor`.",
         "Strict exclusions — NEVER mark any of the following as ads:",
         "- The podcast's own show name, title, host introductions, or episode sign-offs (e.g. 'This is [Show Name]', 'Thanks for listening', 'See you next week').",
         "- Inside jokes, sarcastic/parody 'brought to you by' shoutouts to hosts/friends/crew, humorous fake business ideas, or casual banter/merch mentions that lack a concrete external URL, promo code, or actionable commercial CTA.",
         "- Discussion, analysis, debate, praise, or commentary about topics, guests, books, industries, policies, brands, cars, or current events related to the Episode Title or Episode Description—even if speakers sound supportive or persuasive.",
-        "- Speculative or thematic interpretations (e.g. labeling hosts' discussion of workplace issues, politics, or ideas as a 'subtle promotion' when no commercial sponsor or CTA exists).",
-        "Use Show Name, Episode Title, and Episode Description as grounding context: topics, chapters, and guests listed in the metadata are episode content (NOT ads), whereas explicit sponsors or promo links listed in the description help confirm real sponsor reads ONLY when that sponsor/offer is actually spoken in those transcript segments (never infer or hallucinate a sponsor from metadata alone).",
+        "- Speculative or 'implied' CTAs (e.g. hosts saying 'we should have a psychiatrist on' or discussing mental health/workplace stress is conversation, NOT an implied ad CTA).",
+        "Use Show Name, Episode Title, and Episode Description as grounding context: match transcript `[timestamp]` markers against timestamped chapters in Episode Description—segments inside non-sponsor show chapters (such as `55:40 Job Security...` or guest discussion chapters like `01:00:29 Rich Rebuilds`) are episode content (NOT ads). Conversely, explicit sponsors listed in the description confirm real sponsor reads ONLY when that sponsor/offer is actually spoken in those transcript segments (never infer or hallucinate a sponsor from metadata alone).",
         "Do NOT emit low-confidence guesses—if you are not confident a segment is a real commercial ad or sponsor read, omit it.",
         "Include the full ad read from its opening transition line to its closing call-to-action/disclaimer line using exact segment IDs from this window.",
-        `You MUST respond by calling the ${TOOL_NAME} tool conforming strictly to its JSON schema.`,
+        `You MUST respond by calling the ${TOOL_NAME} tool conforming strictly to its JSON schema (or returning strictly valid JSON if tool invocation is disabled).`,
     ].join("\n");
 
     const metadataLines: string[] = [];
@@ -373,8 +395,9 @@ function buildPrompts(
     if (repairError) {
         parts.push(
             "",
-            `IMPORTANT: Your previous response failed strict schema validation with the following error. Fix the output and call ${TOOL_NAME} again:`,
-            repairError
+            jsonOnlyFallback
+                ? `IMPORTANT: Respond ONLY with a raw JSON object matching { "ad_intervals": [ { "startSegmentId": number, "endSegmentId": number, "confidence": "high"|"medium"|"low", "adType": "host_read"|"dynamic_insertion"|"promo"|"sponsor_mention"|"unknown", "sponsor"?: string, "reason": string } ] } (no markdown fences or extra commentary). Previous error: ${repairError}`
+                : `IMPORTANT: Your previous response failed strict schema validation with the following error. Fix the output and call ${TOOL_NAME} again:\n${repairError}`
         );
     }
 
@@ -421,6 +444,7 @@ async function extractWindowWithRetry(
     maxAttempts: number
 ): Promise<{ intervals: AdInterval[]; usage: AdExtractionUsage }> {
     let lastError = "";
+    let useToolChoice = true;
     const totalUsage: AdExtractionUsage = { inputTokens: 0, outputTokens: 0 };
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -429,7 +453,8 @@ async function extractWindowWithRetry(
             podcastTitle,
             episodeTitle,
             episodeDescription,
-            attempt > 1 ? lastError : undefined
+            attempt > 1 ? lastError : undefined,
+            !useToolChoice
         );
 
         const command = new ConverseCommand({
@@ -440,22 +465,39 @@ async function extractWindowWithRetry(
                 temperature: 0,
                 maxTokens: 4096,
             },
-            toolConfig: {
-                tools: [
-                    {
-                        toolSpec: {
-                            name: TOOL_NAME,
-                            description:
-                                "Records all detected advertisement intervals using exact segment IDs.",
-                            inputSchema: { json: AD_INTERVALS_JSON_SCHEMA as any },
-                        },
-                    },
-                ],
-                toolChoice: { tool: { name: TOOL_NAME } },
-            },
+            ...(useToolChoice
+                ? {
+                      toolConfig: {
+                          tools: [
+                              {
+                                  toolSpec: {
+                                      name: TOOL_NAME,
+                                      description:
+                                          "Records all detected advertisement intervals using exact segment IDs.",
+                                      inputSchema: { json: AD_INTERVALS_JSON_SCHEMA as any },
+                                  },
+                              },
+                          ],
+                          toolChoice: { tool: { name: TOOL_NAME } },
+                      },
+                  }
+                : {}),
         });
 
-        const response = await client.send(command);
+        let response: ConverseCommandOutput;
+        try {
+            response = await client.send(command);
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const isToolSeqError =
+                msg.includes("ToolUse") ||
+                (err instanceof Error && err.name === "ModelErrorException");
+            if (isToolSeqError) {
+                useToolChoice = false;
+            }
+            lastError = msg;
+            continue;
+        }
 
         totalUsage.inputTokens += response.usage?.inputTokens ?? 0;
         totalUsage.outputTokens += response.usage?.outputTokens ?? 0;
@@ -566,6 +608,7 @@ export async function extractAdIntervals(
         minConfidence: options.minConfidence ?? "medium",
         minDurationSeconds: options.minDurationSeconds ?? 8.0,
         podcastTitle: options.podcastTitle,
+        requireSponsorForNonDynamic: true,
     });
 
     return {

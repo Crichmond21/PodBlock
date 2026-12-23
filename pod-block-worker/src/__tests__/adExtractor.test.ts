@@ -311,11 +311,19 @@ describe("adExtractor", () => {
                                                 reason: "Low confidence guess",
                                             },
                                             {
-                                                startSegmentId: 2,
+                                                startSegmentId: 1,
                                                 endSegmentId: 2,
                                                 confidence: "high",
                                                 adType: "host_read",
                                                 sponsor: "N/A",
+                                                reason: "Implied sponsorless conversation",
+                                            },
+                                            {
+                                                startSegmentId: 2,
+                                                endSegmentId: 2,
+                                                confidence: "high",
+                                                adType: "host_read",
+                                                sponsor: "Acme VPN",
                                                 reason: "Explicit commercial CTA",
                                             },
                                         ],
@@ -340,10 +348,55 @@ describe("adExtractor", () => {
                 endSeconds: 80,
                 confidence: "high",
                 adType: "host_read",
-                sponsor: undefined,
+                sponsor: "Acme VPN",
                 reason: "Explicit commercial CTA",
             },
         ]);
+    });
+
+    it("falls back to JSON text mode when Bedrock throws ModelErrorException on ToolUse", async () => {
+        const modelErr = Object.assign(
+            new Error("Model produced invalid sequence as part of ToolUse."),
+            { name: "ModelErrorException" }
+        );
+        const mockClient = {
+            send: jest
+                .fn()
+                .mockRejectedValueOnce(modelErr)
+                .mockResolvedValueOnce({
+                    stopReason: "end_turn",
+                    usage: { inputTokens: 350, outputTokens: 50 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    text: JSON.stringify({
+                                        ad_intervals: [
+                                            {
+                                                startSegmentId: 1,
+                                                endSegmentId: 2,
+                                                confidence: "high",
+                                                adType: "host_read",
+                                                sponsor: "Acme VPN",
+                                                reason: "Recovered via JSON fallback",
+                                            },
+                                        ],
+                                    }),
+                                },
+                            ],
+                        },
+                    },
+                }),
+        };
+
+        const result = await extractAdIntervals(sampleTranscription, {
+            client: mockClient as any,
+        });
+
+        expect(mockClient.send).toHaveBeenCalledTimes(2);
+        expect(result.ad_intervals).toHaveLength(1);
+        expect(result.ad_intervals[0].sponsor).toBe("Acme VPN");
     });
 
     it("drops tiny (<8s) stray ad hallucinations by default in extractAdIntervals", () => {
