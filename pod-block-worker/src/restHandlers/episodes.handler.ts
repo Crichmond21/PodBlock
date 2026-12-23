@@ -1,4 +1,4 @@
-import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { GetObjectCommand, HeadObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { z } from "zod";
@@ -310,87 +310,120 @@ export const ProcessEpisodeHandler: apiCallHandler = {
     },
 };
 
-export const GetEpisodeAudioHandler: apiCallHandler = {
-    path: "/episodes/{episodeId}/audio",
-    method: "GET",
-    handle: async (ctx: ApiRequestContext) => {
-        try {
-            const episodeId = ctx.pathParams.episodeId;
-            if (!episodeId) {
-                return jsonResponse(400, { message: "Missing episodeId path parameter" });
-            }
+export function createGetEpisodeAudioHandler(deps: {
+    episodeDb?: Pick<DynamoDBHandler<typeof Episode>, "read">;
+    s3Client?: Pick<S3Client, "send">;
+    signUrl?: typeof getSignedUrl;
+} = {}): apiCallHandler {
+    const db = deps.episodeDb ?? episodeDb;
+    const s3 = deps.s3Client ?? s3Client;
+    const signUrl = deps.signUrl ?? getSignedUrl;
 
-            const variantParam = ctx.queryParams?.variant?.trim() || "clean";
-            if (variantParam !== "clean" && variantParam !== "original") {
-                return jsonResponse(400, {
-                    message: "Invalid audio variant; expected clean or original",
-                });
-            }
+    return {
+        path: "/episodes/{episodeId}/audio",
+        method: "GET",
+        handle: async (ctx: ApiRequestContext) => {
+            try {
+                const episodeId = ctx.pathParams.episodeId;
+                if (!episodeId) {
+                    return jsonResponse(400, { message: "Missing episodeId path parameter" });
+                }
 
-            const episode = await episodeDb.read({ episode_guid: episodeId });
-            if (!episode) {
-                return jsonResponse(404, { message: "Episode not found" });
-            }
+                const variantParam = ctx.queryParams?.variant?.trim() || "clean";
+                if (variantParam !== "clean" && variantParam !== "original") {
+                    return jsonResponse(400, {
+                        message: "Invalid audio variant; expected clean or original",
+                    });
+                }
 
-            const expiresIn = 14400; // 4 hours so paused/resumed Range requests don't expire mid-episode
+                const episode = await db.read({ episode_guid: episodeId });
+                if (!episode) {
+                    return jsonResponse(404, { message: "Episode not found" });
+                }
 
-            if (variantParam === "original") {
-                if (episode.path_to_s3) {
-                    const url = await getSignedUrl(
-                        s3Client as any,
-                        new GetObjectCommand({
-                            Bucket: ASSETS_BUCKET,
-                            Key: `${episode.path_to_s3}/audio.mp3`,
-                        }),
-                        { expiresIn }
-                    );
+                const expiresIn = 14400; // 4 hours so paused/resumed Range requests don't expire mid-episode
+
+                if (variantParam === "original") {
+                    if (episode.path_to_s3) {
+                        const originalKey = `${episode.path_to_s3}/audio.mp3`;
+                        try {
+                            await s3.send(
+                                new HeadObjectCommand({
+                                    Bucket: ASSETS_BUCKET,
+                                    Key: originalKey,
+                                })
+                            );
+                            const url = await signUrl(
+                                s3 as any,
+                                new GetObjectCommand({
+                                    Bucket: ASSETS_BUCKET,
+                                    Key: originalKey,
+                                }),
+                                { expiresIn }
+                            );
+                            return jsonResponse(200, {
+                                url,
+                                expires_in: expiresIn,
+                                duration_seconds: null,
+                                ads_removed_seconds: null,
+                                variant: "original",
+                            });
+                        } catch (headErr: any) {
+                            const statusCode = headErr?.$metadata?.httpStatusCode;
+                            const isMissing =
+                                headErr?.name === "NotFound" ||
+                                headErr?.name === "NoSuchKey" ||
+                                statusCode === 404;
+                            if (!isMissing) {
+                                console.warn(
+                                    `[${episodeId}] HeadObject failed for ${originalKey}, falling back to mp3_rss_link:`,
+                                    headErr
+                                );
+                            }
+                        }
+                    }
+
                     return jsonResponse(200, {
-                        url,
-                        expires_in: expiresIn,
+                        url: episode.mp3_rss_link,
+                        expires_in: 0,
                         duration_seconds: null,
                         ads_removed_seconds: null,
                         variant: "original",
                     });
                 }
 
+                if (
+                    episode.extraction_status !== transactionStatus.Completed ||
+                    !episode.clean_audio_s3_path
+                ) {
+                    return jsonResponse(409, {
+                        message: "Clean audio is not ready yet",
+                        status: episode.extraction_status,
+                    });
+                }
+
+                const url = await signUrl(
+                    s3 as any,
+                    new GetObjectCommand({
+                        Bucket: ASSETS_BUCKET,
+                        Key: episode.clean_audio_s3_path,
+                    }),
+                    { expiresIn }
+                );
+
                 return jsonResponse(200, {
-                    url: episode.mp3_rss_link,
-                    expires_in: 0,
-                    duration_seconds: null,
-                    ads_removed_seconds: null,
-                    variant: "original",
+                    url,
+                    expires_in: expiresIn,
+                    duration_seconds: episode.clean_audio_duration_seconds ?? null,
+                    ads_removed_seconds: episode.ads_removed_seconds ?? null,
+                    variant: "clean",
                 });
+            } catch (error) {
+                console.error("Error generating pre-signed audio URL:", error);
+                return jsonResponse(500, { message: "Internal Server Error" });
             }
+        },
+    };
+}
 
-            if (
-                episode.extraction_status !== transactionStatus.Completed ||
-                !episode.clean_audio_s3_path
-            ) {
-                return jsonResponse(409, {
-                    message: "Clean audio is not ready yet",
-                    status: episode.extraction_status,
-                });
-            }
-
-            const url = await getSignedUrl(
-                s3Client as any,
-                new GetObjectCommand({
-                    Bucket: ASSETS_BUCKET,
-                    Key: episode.clean_audio_s3_path,
-                }),
-                { expiresIn }
-            );
-
-            return jsonResponse(200, {
-                url,
-                expires_in: expiresIn,
-                duration_seconds: episode.clean_audio_duration_seconds ?? null,
-                ads_removed_seconds: episode.ads_removed_seconds ?? null,
-                variant: "clean",
-            });
-        } catch (error) {
-            console.error("Error generating pre-signed audio URL:", error);
-            return jsonResponse(500, { message: "Internal Server Error" });
-        }
-    },
-};
+export const GetEpisodeAudioHandler: apiCallHandler = createGetEpisodeAudioHandler();

@@ -271,7 +271,9 @@ resources:
                 - Effect: Allow
                   Action:
                     - s3:GetObject
-                  Resource: "arn:aws:s3:::pod-block-transcription-assets/*/*/clean_audio.mp3"
+                  Resource:
+                    - "arn:aws:s3:::pod-block-transcription-assets/*/*/clean_audio.mp3"
+                    - "arn:aws:s3:::pod-block-transcription-assets/*/*/audio.mp3"
                 - Effect: Allow
                   Action:
                     - cognito-idp:AdminCreateUser
@@ -311,6 +313,7 @@ resources:
                   Action:
                     - s3:GetObject
                     - s3:PutObject
+                    - s3:PutObjectTagging
                   Resource: "arn:aws:s3:::pod-block-transcription-assets/*"
                 - Effect: Allow
                   Action:
@@ -427,6 +430,26 @@ resources:
         BucketName: pod-block-transcription-assets
         VersioningConfiguration:
           Status: Enabled
+        LifecycleConfiguration:
+          Rules:
+            - Id: ExpireIntermediateChunks
+              Status: Enabled
+              TagFilters:
+                - Key: lifecycle
+                  Value: chunk
+              ExpirationInDays: 1
+            - Id: ExpireRawSourceAudio
+              Status: Enabled
+              TagFilters:
+                - Key: lifecycle
+                  Value: raw-audio
+              ExpirationInDays: 14
+            - Id: ExpireNoncurrentVersionsAndMultipart
+              Status: Enabled
+              NoncurrentVersionExpiration:
+                NoncurrentDays: 1
+              AbortIncompleteMultipartUpload:
+                DaysAfterInitiation: 1
         CorsConfiguration:
           CorsRules:
             - AllowedMethods:

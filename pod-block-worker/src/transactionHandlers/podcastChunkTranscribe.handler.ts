@@ -121,7 +121,8 @@ export const transcribeChunk = async (
                 Bucket: "pod-block-transcription-assets",
                 Key: transcriptionS3Key,
                 Body: JSON.stringify(transcriptionJson),
-                ContentType: "application/json"
+                ContentType: "application/json",
+                Tagging: "lifecycle=chunk"
             })
         );
 

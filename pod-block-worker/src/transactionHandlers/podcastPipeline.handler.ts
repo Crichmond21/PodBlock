@@ -88,12 +88,15 @@ const PodcastPipelineHandlerDef: sqsHandler = {
             const wavStats = fs.statSync(tempWavPath);
             console.log(`[${episodeId}] Converted to WAV: ${(wavStats.size / 1024 / 1024).toFixed(2)}MB`);
 
-            // Step 3: Upload original MP3 to S3
+            // Step 3: Upload original MP3 to S3 (tagged for lifecycle expiry after raw audio retention window)
             console.log(`[${episodeId}] Uploading MP3 to S3`);
             await s3Client.send(new PutObjectCommand({
                 Bucket: "pod-block-transcription-assets",
                 Key: `${s3KeyPrefix}/audio.mp3`,
-                Body: fs.readFileSync(tempMp3Path)
+                Body: fs.createReadStream(tempMp3Path),
+                ContentLength: mp3Stats.size,
+                ContentType: "audio/mpeg",
+                Tagging: "lifecycle=raw-audio"
             }));
 
             // Step 4: Chunk the WAV file
@@ -117,7 +120,9 @@ const PodcastPipelineHandlerDef: sqsHandler = {
                 await s3Client.send(new PutObjectCommand({
                     Bucket: "pod-block-transcription-assets",
                     Key: chunk.s3Key,
-                    Body: chunkData
+                    Body: chunkData,
+                    ContentType: "audio/wav",
+                    Tagging: "lifecycle=chunk"
                 }));
 
                 // Cleanup chunk file
