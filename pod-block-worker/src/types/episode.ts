@@ -11,6 +11,31 @@ export const AudioChunkSchema = z.object({
 
 export type AudioChunkType = z.infer<typeof AudioChunkSchema>;
 
+export const AdIntervalSchema = z.object({
+    startSeconds: z.number().nonnegative(),
+    endSeconds: z.number().positive(),
+    confidence: z.enum(["high", "medium", "low"]).default("medium"),
+    adType: z.enum([
+        "host_read",
+        "dynamic_insertion",
+        "promo",
+        "sponsor_mention",
+        "unknown"
+    ]).default("unknown"),
+    sponsor: z.string().optional(),
+    reason: z.string().min(1)
+}).refine((interval) => interval.endSeconds > interval.startSeconds, {
+    message: "endSeconds must be greater than startSeconds"
+});
+
+export type AdInterval = z.infer<typeof AdIntervalSchema>;
+
+export const AdExtractionResultSchema = z.object({
+    ad_intervals: z.array(AdIntervalSchema)
+});
+
+export type AdExtractionResult = z.infer<typeof AdExtractionResultSchema>;
+
 export const Episode = z.object({
     title: z.string(),
     description: z.string(),
@@ -27,6 +52,8 @@ export const Episode = z.object({
         transactionStatus.Processing,
         transactionStatus.Transcribing,
         transactionStatus.Succeess,
+        transactionStatus.ExtractingAds,
+        transactionStatus.AdsExtracted,
         transactionStatus.Error,
         transactionStatus.Cancelled
     ]).default(transactionStatus.NotStarted),
@@ -41,5 +68,16 @@ export const Episode = z.object({
     chunks_metadata: z.array(AudioChunkSchema).optional(),
     transcription_s3_path: z.string().optional(),
     transcription_completed_at: z.string().datetime().optional(),
+
+    // Ad extraction fields
+    ad_intervals: z.array(AdIntervalSchema).optional(),
+    ad_extraction_model: z.string().optional(),
+    ad_intervals_s3_path: z.string().optional(),
+    ad_extraction_completed_at: z.string().datetime().optional(),
+    ad_extraction_usage: z.object({
+        inputTokens: z.number().int().nonnegative(),
+        outputTokens: z.number().int().nonnegative()
+    }).optional(),
+
     error_message: z.string().optional()
 }).passthrough();

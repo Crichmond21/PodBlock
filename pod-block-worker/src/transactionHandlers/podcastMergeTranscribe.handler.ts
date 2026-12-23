@@ -1,4 +1,5 @@
 import { S3Client, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3"
+import { SQSClient, SendMessageCommand } from "@aws-sdk/client-sqs"
 import { SQSRecord } from "aws-lambda"
 import { DynamoDBHandler } from "../utils/dynamoDBHandler"
 import { Episode } from "../types/episode"
@@ -12,6 +13,7 @@ import * as z from "zod"
 import { Readable } from "stream"
 
 const s3Client = new S3Client({});
+const sqsClient = new SQSClient({});
 const episodeDb = new DynamoDBHandler(Episode, "PodBlock-Episode");
 
 // Define the event schema for merge transcription
@@ -137,6 +139,34 @@ export const mergeChunkTranscriptions = async (
                 transcription_s3_path: finalTranscriptionKey,
                 transcription_completed_at: new Date().toISOString()
             }
+        );
+
+        // Step 5: Dispatch Podcast:ExtractAds to identify ad intervals
+        const queueUrl = process.env.QUEUE_URL;
+        if (!queueUrl) {
+            throw new Error("QUEUE_URL environment variable not set");
+        }
+
+        console.log(`[${episodeId}] Dispatching Podcast:ExtractAds`);
+        await sqsClient.send(
+            new SendMessageCommand({
+                QueueUrl: queueUrl,
+                MessageBody: JSON.stringify({
+                    episodeId,
+                    podcastId,
+                    s3KeyPrefix,
+                    transcriptionS3Key: finalTranscriptionKey,
+                    ...(mergedTranscription.durationSeconds !== undefined
+                        ? { durationSeconds: mergedTranscription.durationSeconds }
+                        : {})
+                }),
+                MessageAttributes: {
+                    eventType: {
+                        StringValue: "Podcast:ExtractAds",
+                        DataType: "String"
+                    }
+                }
+            })
         );
 
         const preview = mergedTranscription.text.substring(0, 200);

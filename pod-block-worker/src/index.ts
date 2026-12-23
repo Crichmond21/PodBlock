@@ -3,6 +3,7 @@ import { TransactionHandler } from "./utils/transactionHandler";
 import { PodcastPipelineHandler } from "./transactionHandlers/podcastPipeline.handler";
 import { PodcastChunkTranscribeHandler } from "./transactionHandlers/podcastChunkTranscribe.handler";
 import { PodcastMergeTranscribeHandler } from "./transactionHandlers/podcastMergeTranscribe.handler";
+import { PodcastExtractAdsHandler } from "./transactionHandlers/podcastExtractAds.handler";
 import { RestHandler } from "./utils/restHandler";
 import { PodcastHandler } from "./restHandlers/podcast.handler";
 import { ProducerHandler } from "./restHandlers/producer.handler";
@@ -43,6 +44,9 @@ const consumer = async (event: SQSEvent) => {
     
     // Podcast:MergeTranscription -> Merge chunk transcriptions into final output
     transactionHandler.register(PodcastMergeTranscribeHandler);
+
+    // Podcast:ExtractAds -> Identify ad intervals using Bedrock
+    transactionHandler.register(PodcastExtractAdsHandler);
   }
 
   return transactionHandler.handle(event);

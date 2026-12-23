@@ -28,6 +28,10 @@ provider:
           Action:
             - sqs:SendMessage
           Resource: "arn:aws:sqs:us-east-1:${aws:accountId}:pod-block-podcast-queue"
+        - Effect: Allow
+          Action:
+            - bedrock:InvokeModel
+          Resource: "*"
 
 functions:
   producer_service:
@@ -68,6 +72,8 @@ functions:
     memorySize: 3008
     ephemeralStorageSize: 2048
     architecture: x86_64
+    environment:
+      AD_EXTRACTION_MODEL_ID: ${env:AD_EXTRACTION_MODEL_ID, 'google.gemma-3-27b-it'}
     events:
       - sqs:
           arn: "arn:aws:sqs:us-east-1:${aws:accountId}:pod-block-podcast-queue"

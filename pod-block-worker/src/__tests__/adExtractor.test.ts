@@ -1,0 +1,241 @@
+import {
+    buildTranscriptWindows,
+    extractAdIntervals,
+    normalizeAndMergeAdIntervals,
+} from "../utils/adExtractor";
+import { NormalizedTranscription } from "../utils/audioChunker";
+
+describe("adExtractor", () => {
+    const sampleTranscription: NormalizedTranscription = {
+        text: "Intro hello. Sponsored by Acme VPN. Use code POD at acme.com. Back to show.",
+        durationSeconds: 120,
+        segments: [
+            { id: 0, start: 0, end: 10, text: "Intro hello." },
+            { id: 1, start: 10, end: 40, text: "Sponsored by Acme VPN." },
+            { id: 2, start: 40, end: 80, text: "Use code POD at acme.com." },
+            { id: 3, start: 80, end: 120, text: "Back to show." },
+        ],
+    };
+
+    it("builds overlapping windows with segment bounds when transcript exceeds maxWindowChars", () => {
+        const { windows, segmentsById } = buildTranscriptWindows(sampleTranscription, 45, 1);
+        expect(windows.length).toBeGreaterThan(1);
+        expect(windows[0].startSegmentId).toBe(0);
+        expect(windows[windows.length - 1].endSegmentId).toBe(3);
+        expect(segmentsById.size).toBe(4);
+    });
+
+    it("throws if transcription has no timestamped segments", () => {
+        expect(() =>
+            buildTranscriptWindows({ text: "empty", segments: [] })
+        ).toThrow(/no timestamped segments/);
+    });
+
+    it("clamps, sorts, filters tiny fragments, and merges adjacent ad intervals", () => {
+        const merged = normalizeAndMergeAdIntervals(
+            [
+                {
+                    startSeconds: 41.5,
+                    endSeconds: 78,
+                    confidence: "high",
+                    adType: "host_read",
+                    sponsor: "Acme VPN",
+                    reason: "Promo code CTA",
+                },
+                {
+                    startSeconds: 10,
+                    endSeconds: 40,
+                    confidence: "medium",
+                    adType: "host_read",
+                    sponsor: "Acme VPN",
+                    reason: "Sponsor intro",
+                },
+                {
+                    startSeconds: 95,
+                    endSeconds: 95.4,
+                    confidence: "low",
+                    adType: "unknown",
+                    reason: "Too short",
+                },
+                {
+                    startSeconds: 110,
+                    endSeconds: 135,
+                    confidence: "high",
+                    adType: "dynamic_insertion",
+                    reason: "Post-roll ad",
+                },
+            ],
+            120,
+            2.0,
+            1.0
+        );
+
+        expect(merged).toHaveLength(2);
+        expect(merged[0]).toEqual({
+            startSeconds: 10,
+            endSeconds: 78,
+            confidence: "high",
+            adType: "host_read",
+            sponsor: "Acme VPN",
+            reason: "Sponsor intro; Promo code CTA",
+        });
+        expect(merged[1]).toEqual({
+            startSeconds: 110,
+            endSeconds: 120,
+            confidence: "high",
+            adType: "dynamic_insertion",
+            sponsor: undefined,
+            reason: "Post-roll ad",
+        });
+    });
+
+    it("resolves Bedrock segment IDs into exact transcript timestamps", async () => {
+        const mockClient = {
+            send: jest.fn().mockResolvedValue({
+                stopReason: "tool_use",
+                usage: { inputTokens: 500, outputTokens: 80 },
+                output: {
+                    message: {
+                        role: "assistant",
+                        content: [
+                            {
+                                toolUse: {
+                                    toolUseId: "tu-1",
+                                    name: "record_ad_intervals",
+                                    input: {
+                                        ad_intervals: [
+                                            {
+                                                startSegmentId: 1,
+                                                endSegmentId: 2,
+                                                confidence: "high",
+                                                adType: "host_read",
+                                                sponsor: "Acme VPN",
+                                                reason: "Sponsored read with promo code",
+                                            },
+                                        ],
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                },
+            }),
+        };
+
+        const result = await extractAdIntervals(sampleTranscription, {
+            modelId: "google.gemma-3-27b-it",
+            client: mockClient as any,
+        });
+
+        expect(mockClient.send).toHaveBeenCalledTimes(1);
+        expect(result.modelId).toBe("google.gemma-3-27b-it");
+        expect(result.usage).toEqual({ inputTokens: 500, outputTokens: 80 });
+        expect(result.ad_intervals).toEqual([
+            {
+                startSeconds: 10,
+                endSeconds: 80,
+                confidence: "high",
+                adType: "host_read",
+                sponsor: "Acme VPN",
+                reason: "Sponsored read with promo code",
+            },
+        ]);
+    });
+
+    it("retries with repair prompt when model returns invalid or out-of-window segment IDs", async () => {
+        const mockClient = {
+            send: jest
+                .fn()
+                .mockResolvedValueOnce({
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 400, outputTokens: 40 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "tu-bad",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 2,
+                                                    endSegmentId: 1, // invalid: end < start
+                                                    confidence: "high",
+                                                    adType: "host_read",
+                                                    reason: "Bad interval",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                })
+                .mockResolvedValueOnce({
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 450, outputTokens: 60 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "tu-good",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 1,
+                                                    endSegmentId: 2,
+                                                    confidence: "high",
+                                                    adType: "host_read",
+                                                    sponsor: "Acme VPN",
+                                                    reason: "Corrected interval",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                }),
+        };
+
+        const result = await extractAdIntervals(sampleTranscription, {
+            modelId: "google.gemma-3-27b-it",
+            client: mockClient as any,
+        });
+
+        expect(mockClient.send).toHaveBeenCalledTimes(2);
+        expect(result.usage).toEqual({ inputTokens: 850, outputTokens: 100 });
+        expect(result.ad_intervals[0].startSeconds).toBe(10);
+        expect(result.ad_intervals[0].endSeconds).toBe(80);
+    });
+
+    it("throws after exhausting repair attempts", async () => {
+        const mockClient = {
+            send: jest.fn().mockResolvedValue({
+                stopReason: "end_turn",
+                usage: { inputTokens: 100, outputTokens: 20 },
+                output: {
+                    message: {
+                        role: "assistant",
+                        content: [{ text: "I could not call the tool." }],
+                    },
+                },
+            }),
+        };
+
+        await expect(
+            extractAdIntervals(sampleTranscription, {
+                maxAttemptsPerWindow: 2,
+                client: mockClient as any,
+            })
+        ).rejects.toThrow(/failed schema validation/);
+        expect(mockClient.send).toHaveBeenCalledTimes(2);
+    });
+});
