@@ -39,6 +39,7 @@ functions:
     environment:
       QUEUE_URL: !Ref PodcastQueue
       EPISODE_TABLE_NAME: PodBlock-Episode
+      PODCAST_TABLE_NAME: PodBlock-Podcast
       USERS_TABLE_NAME: PodBlock-Users
       USER_PODCASTS_TABLE_NAME: PodBlock-UserPodcasts
       RATE_LIMITS_TABLE_NAME: PodBlock-RateLimits
@@ -140,6 +141,22 @@ functions:
           batchSize: 1
           maximumConcurrency: 3
           functionResponseType: ReportBatchItemFailures
+
+  dlq_handler:
+    image:
+      uri: ${aws:accountId}.dkr.ecr.${aws:region}.amazonaws.com/pod-block-podcast-data:latest
+      command:
+        - entries/dlq.handler
+    role: ConsumerServiceRole
+    timeout: 29
+    memorySize: 256
+    architecture: x86_64
+    environment:
+      EPISODE_TABLE_NAME: PodBlock-Episode
+    events:
+      - sqs:
+          arn: !GetAtt PodcastDeadLetterQueue.Arn
+          batchSize: 1
 
 resources:
   Conditions:
@@ -260,6 +277,12 @@ resources:
                         - '/index/*'
                 - Effect: Allow
                   Action:
+                    - dynamodb:GetItem
+                    - dynamodb:PutItem
+                  Resource:
+                    - !GetAtt Podcast.Arn
+                - Effect: Allow
+                  Action:
                     - dynamodb:UpdateItem
                   Resource:
                     - !GetAtt PodBlockRateLimits.Arn
@@ -323,6 +346,7 @@ resources:
                     - sqs:GetQueueAttributes
                   Resource:
                     - !GetAtt PodcastQueue.Arn
+                    - !GetAtt PodcastDeadLetterQueue.Arn
                 - Effect: Allow
                   Action:
                     - bedrock:InvokeModel
@@ -380,6 +404,9 @@ resources:
         KeySchema:
           - AttributeName: id
             KeyType: HASH
+        TimeToLiveSpecification:
+          AttributeName: ttl
+          Enabled: true
 
     PodBlockUsers:
       Type: AWS::DynamoDB::Table

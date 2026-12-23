@@ -173,6 +173,9 @@ export async function safeDownloadAudioToFile(
             responseType: "stream",
             timeout: timeoutMs,
             maxRedirects: 0,
+            headers: {
+                "User-Agent": "PodBlock/1.0",
+            },
             validateStatus: (status) => status >= 200 && status < 400,
         });
 
@@ -219,14 +222,24 @@ export async function safeDownloadAudioToFile(
     throw new Error(`Exceeded maximum redirects (${maxRedirects})`);
 }
 
+export interface SafeFetchTextResult {
+    status: number;
+    data: string;
+    etag?: string;
+    lastModified?: string;
+}
+
 /**
- * Fetches text/XML/JSON from an external URL with SSRF protection at every redirect hop
- * and strict size/timeout bounds.
+ * Fetches text/XML/JSON along with HTTP status and conditional-cache headers
+ * (`ETag`, `Last-Modified`), supporting optional `304 Not Modified` responses.
  */
-export async function safeFetchText(
+export async function safeFetchTextWithMetadata(
     url: string,
-    options: SafeDownloadOptions & { headers?: Record<string, string> } = {}
-): Promise<string> {
+    options: SafeDownloadOptions & {
+        headers?: Record<string, string>;
+        allowNotModified?: boolean;
+    } = {}
+): Promise<SafeFetchTextResult> {
     const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
     const maxBytes = options.maxBytes ?? 25 * 1024 * 1024; // 25 MB
     const timeoutMs = options.timeoutMs ?? 10_000;
@@ -246,10 +259,26 @@ export async function safeFetchText(
             maxContentLength: maxBytes,
             maxRedirects: 0,
             headers: options.headers,
-            validateStatus: (status: number) => status >= 200 && status < 400,
+            validateStatus: (status: number) =>
+                (status >= 200 && status < 400) ||
+                (options.allowNotModified === true && status === 304),
         } as any);
 
         if (response.status >= 300 && response.status < 400) {
+            if (response.status === 304 && options.allowNotModified) {
+                return {
+                    status: 304,
+                    data: "",
+                    etag:
+                        typeof response.headers?.etag === "string"
+                            ? response.headers.etag
+                            : undefined,
+                    lastModified:
+                        typeof response.headers?.["last-modified"] === "string"
+                            ? response.headers["last-modified"]
+                            : undefined,
+                };
+            }
             const location = response.headers?.location;
             if (!location || typeof location !== "string") {
                 throw new Error(`Redirect (${response.status}) missing Location header`);
@@ -258,11 +287,36 @@ export async function safeFetchText(
             continue;
         }
 
-        if (typeof response.data !== "string") {
-            return JSON.stringify(response.data);
-        }
-        return response.data;
+        const data =
+            typeof response.data === "string"
+                ? response.data
+                : JSON.stringify(response.data);
+
+        return {
+            status: response.status,
+            data,
+            etag:
+                typeof response.headers?.etag === "string"
+                    ? response.headers.etag
+                    : undefined,
+            lastModified:
+                typeof response.headers?.["last-modified"] === "string"
+                    ? response.headers["last-modified"]
+                    : undefined,
+        };
     }
 
     throw new Error(`Exceeded maximum redirects (${maxRedirects})`);
+}
+
+/**
+ * Fetches text/XML/JSON from an external URL with SSRF protection at every redirect hop
+ * and strict size/timeout bounds.
+ */
+export async function safeFetchText(
+    url: string,
+    options: SafeDownloadOptions & { headers?: Record<string, string> } = {}
+): Promise<string> {
+    const res = await safeFetchTextWithMetadata(url, options);
+    return res.data;
 }

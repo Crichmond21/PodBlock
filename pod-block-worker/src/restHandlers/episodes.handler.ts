@@ -22,7 +22,7 @@ const ASSETS_BUCKET =
     process.env.ASSETS_BUCKET_NAME || "pod-block-transcription-assets";
 const episodeDb = new DynamoDBHandler(Episode, EPISODE_TABLE);
 
-const IN_PROGRESS_STATUSES = new Set<transactionStatus>([
+const IN_PROGRESS_STATUS_LIST = [
     transactionStatus.Pending,
     transactionStatus.Processing,
     transactionStatus.Transcribing,
@@ -30,7 +30,25 @@ const IN_PROGRESS_STATUSES = new Set<transactionStatus>([
     transactionStatus.ExtractingAds,
     transactionStatus.AdsExtracted,
     transactionStatus.RemovingAds,
-]);
+] as const;
+
+const IN_PROGRESS_STATUSES = new Set<transactionStatus>(IN_PROGRESS_STATUS_LIST);
+
+export const STALE_IN_PROGRESS_MS = 30 * 60 * 1000;
+
+export function isEpisodeInProgressStale(
+    episode: Pick<z.infer<typeof Episode>, "extraction_status" | "updated_at" | "created_at">,
+    nowMs: number = Date.now()
+): boolean {
+    if (!IN_PROGRESS_STATUSES.has(episode.extraction_status)) {
+        return false;
+    }
+    const ts = Date.parse(episode.updated_at ?? episode.created_at ?? "");
+    if (Number.isNaN(ts)) {
+        return true;
+    }
+    return nowMs - ts >= STALE_IN_PROGRESS_MS;
+}
 
 const ProcessEpisodeRequestSchema = z.object({
     podcast_id: z.string().min(1),
@@ -198,101 +216,24 @@ export const GetEpisodeStatusHandler: apiCallHandler = {
     },
 };
 
-export const ProcessEpisodeHandler: apiCallHandler = {
-    path: "/episodes/process",
-    method: "POST",
-    handle: async (ctx: ApiRequestContext) => {
-        try {
-            const parsed = ProcessEpisodeRequestSchema.safeParse(ctx.body);
-            if (!parsed.success) {
-                return jsonResponse(400, {
-                    message: "Invalid episode processing payload",
-                    errors: parsed.error.issues,
-                });
-            }
-
-            const data = parsed.data;
-            const episodeId = computeDeterministicEpisodeId(
-                data.podcast_id,
-                data.raw_guid
-            );
-
-            const existing = await episodeDb.read({ episode_guid: episodeId });
-            if (existing) {
-                if (existing.extraction_status === transactionStatus.Completed) {
-                    return jsonResponse(200, toEpisodeSummary(existing));
-                }
-                if (IN_PROGRESS_STATUSES.has(existing.extraction_status)) {
-                    return jsonResponse(202, toEpisodeSummary(existing));
-                }
-            }
-
-            try {
-                await assertSafeExternalUrl(data.mp3_rss_link);
-            } catch (urlError) {
-                return jsonResponse(400, {
-                    message:
-                        urlError instanceof Error
-                            ? urlError.message
-                            : "Invalid mp3_rss_link URL",
-                });
-            }
-
-            const quota = await consumeDailyProcessingQuota(ctx.auth!.user_id);
-            if (!quota.allowed) {
-                return jsonResponse(429, {
-                    message: `Daily processing limit (${quota.limit} new episodes/day) reached`,
-                });
-            }
-
-            const now = new Date().toISOString();
-            const newEpisode: z.infer<typeof Episode> = {
-                episode_guid: episodeId,
-                raw_guid: data.raw_guid,
-                podcast_id: data.podcast_id,
-                ...(data.podcast_title ? { podcast_title: data.podcast_title } : {}),
-                title: data.title,
-                description: data.description,
-                date_published: data.date_published,
-                mp3_rss_link: data.mp3_rss_link,
-                extraction_status: transactionStatus.Pending,
-                created_at: existing?.created_at ?? now,
-                updated_at: now,
-            };
-
-            try {
-                await episodeDb.write(
-                    newEpisode,
-                    "attribute_not_exists(episode_guid) OR extraction_status IN (:notStarted, :err, :cancelled)",
-                    {
-                        ":notStarted": transactionStatus.NotStarted,
-                        ":err": transactionStatus.Error,
-                        ":cancelled": transactionStatus.Cancelled,
-                    }
-                );
-            } catch (condErr: any) {
-                if (condErr?.name === "ConditionalCheckFailedException") {
-                    const raced = await episodeDb.read({ episode_guid: episodeId });
-                    if (raced) {
-                        const code =
-                            raced.extraction_status === transactionStatus.Completed
-                                ? 200
-                                : 202;
-                        return jsonResponse(code, toEpisodeSummary(raced));
-                    }
-                }
-                throw condErr;
-            }
-
-            const queueUrl = process.env.QUEUE_URL;
-            if (!queueUrl) {
-                throw new Error("QUEUE_URL environment variable not set");
-            }
-
+export function createProcessEpisodeHandler(deps: {
+    episodeDb?: Pick<DynamoDBHandler<typeof Episode>, "read" | "write">;
+    checkQuota?: typeof consumeDailyProcessingQuota;
+    validateUrl?: typeof assertSafeExternalUrl;
+    sendSqs?: (episode: z.infer<typeof Episode>, queueUrl: string) => Promise<void>;
+    nowMs?: () => number;
+} = {}): apiCallHandler {
+    const db = deps.episodeDb ?? episodeDb;
+    const checkQuota = deps.checkQuota ?? consumeDailyProcessingQuota;
+    const validateUrl = deps.validateUrl ?? assertSafeExternalUrl;
+    const nowMsFn = deps.nowMs ?? Date.now;
+    const sendSqs =
+        deps.sendSqs ??
+        (async (episode: z.infer<typeof Episode>, queueUrl: string) => {
             await sqsClient.send(
                 new SendMessageCommand({
                     QueueUrl: queueUrl,
-                    MessageBody: JSON.stringify(newEpisode),
+                    MessageBody: JSON.stringify(episode),
                     MessageAttributes: {
                         eventType: {
                             StringValue: "Podcast:Published",
@@ -301,14 +242,130 @@ export const ProcessEpisodeHandler: apiCallHandler = {
                     },
                 })
             );
+        });
 
-            return jsonResponse(202, toEpisodeSummary(newEpisode));
-        } catch (error) {
-            console.error("Error queuing episode for processing:", error);
-            return jsonResponse(500, { message: "Internal Server Error" });
-        }
-    },
-};
+    return {
+        path: "/episodes/process",
+        method: "POST",
+        handle: async (ctx: ApiRequestContext) => {
+            try {
+                const parsed = ProcessEpisodeRequestSchema.safeParse(ctx.body);
+                if (!parsed.success) {
+                    return jsonResponse(400, {
+                        message: "Invalid episode processing payload",
+                        errors: parsed.error.issues,
+                    });
+                }
+
+                const data = parsed.data;
+                const episodeId = computeDeterministicEpisodeId(
+                    data.podcast_id,
+                    data.raw_guid
+                );
+
+                const currentNowMs = nowMsFn();
+                const existing = await db.read({ episode_guid: episodeId });
+                if (existing) {
+                    if (existing.extraction_status === transactionStatus.Completed) {
+                        return jsonResponse(200, toEpisodeSummary(existing));
+                    }
+                    if (
+                        IN_PROGRESS_STATUSES.has(existing.extraction_status) &&
+                        !isEpisodeInProgressStale(existing, currentNowMs)
+                    ) {
+                        return jsonResponse(202, toEpisodeSummary(existing));
+                    }
+                }
+
+                try {
+                    await validateUrl(data.mp3_rss_link);
+                } catch (urlError) {
+                    return jsonResponse(400, {
+                        message:
+                            urlError instanceof Error
+                                ? urlError.message
+                                : "Invalid mp3_rss_link URL",
+                    });
+                }
+
+                const quota = await checkQuota(ctx.auth!.user_id);
+                if (!quota.allowed) {
+                    return jsonResponse(429, {
+                        message: `Daily processing limit (${quota.limit} new episodes/day) reached`,
+                    });
+                }
+
+                const now = new Date(currentNowMs).toISOString();
+                const staleCutoff = new Date(
+                    currentNowMs - STALE_IN_PROGRESS_MS
+                ).toISOString();
+                const newEpisode: z.infer<typeof Episode> = {
+                    episode_guid: episodeId,
+                    raw_guid: data.raw_guid,
+                    podcast_id: data.podcast_id,
+                    ...(data.podcast_title ? { podcast_title: data.podcast_title } : {}),
+                    title: data.title,
+                    description: data.description,
+                    date_published: data.date_published,
+                    mp3_rss_link: data.mp3_rss_link,
+                    extraction_status: transactionStatus.Pending,
+                    created_at: existing?.created_at ?? now,
+                    updated_at: now,
+                };
+
+                try {
+                    await db.write(
+                        newEpisode,
+                        [
+                            "attribute_not_exists(episode_guid)",
+                            "extraction_status IN (:notStarted, :err, :cancelled)",
+                            "(extraction_status IN (:pending, :processing, :transcribing, :succeess, :extractingAds, :adsExtracted, :removingAds) AND (attribute_not_exists(updated_at) OR updated_at <= :staleCutoff))",
+                        ].join(" OR "),
+                        {
+                            ":notStarted": transactionStatus.NotStarted,
+                            ":err": transactionStatus.Error,
+                            ":cancelled": transactionStatus.Cancelled,
+                            ":pending": transactionStatus.Pending,
+                            ":processing": transactionStatus.Processing,
+                            ":transcribing": transactionStatus.Transcribing,
+                            ":succeess": transactionStatus.Succeess,
+                            ":extractingAds": transactionStatus.ExtractingAds,
+                            ":adsExtracted": transactionStatus.AdsExtracted,
+                            ":removingAds": transactionStatus.RemovingAds,
+                            ":staleCutoff": staleCutoff,
+                        }
+                    );
+                } catch (condErr: any) {
+                    if (condErr?.name === "ConditionalCheckFailedException") {
+                        const raced = await db.read({ episode_guid: episodeId });
+                        if (raced) {
+                            const code =
+                                raced.extraction_status === transactionStatus.Completed
+                                    ? 200
+                                    : 202;
+                            return jsonResponse(code, toEpisodeSummary(raced));
+                        }
+                    }
+                    throw condErr;
+                }
+
+                const queueUrl = process.env.QUEUE_URL;
+                if (!queueUrl) {
+                    throw new Error("QUEUE_URL environment variable not set");
+                }
+
+                await sendSqs(newEpisode, queueUrl);
+
+                return jsonResponse(202, toEpisodeSummary(newEpisode));
+            } catch (error) {
+                console.error("Error queuing episode for processing:", error);
+                return jsonResponse(500, { message: "Internal Server Error" });
+            }
+        },
+    };
+}
+
+export const ProcessEpisodeHandler: apiCallHandler = createProcessEpisodeHandler();
 
 export function createGetEpisodeAudioHandler(deps: {
     episodeDb?: Pick<DynamoDBHandler<typeof Episode>, "read">;

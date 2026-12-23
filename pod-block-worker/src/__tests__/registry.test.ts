@@ -1,4 +1,10 @@
-import { parseItunesDuration, parseRssFeedXml } from "../restHandlers/registry.handler";
+import {
+    buildSharedFeedCacheId,
+    clearRegistryCache,
+    fetchAndParsePodcastFeed,
+    parseItunesDuration,
+    parseRssFeedXml,
+} from "../restHandlers/registry.handler";
 
 describe("registry RSS parser", () => {
     it("parses itunes:duration in HH:MM:SS, MM:SS, and seconds", () => {
@@ -59,5 +65,77 @@ describe("registry RSS parser", () => {
 </rss>`;
         const feed = parseRssFeedXml(xml, "https://example.com/feed.xml", 10);
         expect(feed.episodes[0].description).toBe(longText);
+    });
+
+    it("uses shared DynamoDB cache, 304 Not Modified refresh, and stale fallback on error", async () => {
+        clearRegistryCache();
+        const rssUrl = "https://example.com/shared-feed.xml";
+        const now = Date.parse("2026-12-23T12:00:00.000Z");
+        const cachedRecord = {
+            id: buildSharedFeedCacheId(rssUrl),
+            rss_url: rssUrl,
+            title: "Cached Show",
+            description: "Desc",
+            episodes: [
+                {
+                    raw_guid: "g1",
+                    title: "Cached Ep 1",
+                    description: "Ep desc",
+                    date_published: "2026-12-23T10:00:00.000Z",
+                    mp3_rss_link: "https://cdn.example.com/1.mp3",
+                },
+            ],
+            etag: '"v1"',
+            fetched_at: now - 60_000, // 1m old -> fresh
+        };
+
+        const fetchFreshMock = jest.fn();
+        const feed1 = await fetchAndParsePodcastFeed(rssUrl, 10, {
+            cacheDb: { read: jest.fn().mockResolvedValue(cachedRecord), write: jest.fn() },
+            fetchFeed: fetchFreshMock,
+            now: () => now,
+        });
+        expect(feed1.title).toBe("Cached Show");
+        expect(fetchFreshMock).not.toHaveBeenCalled();
+
+        // Expired fresh window (10m old) -> 304 Not Modified reuses cached episodes
+        clearRegistryCache();
+        const writeMock = jest.fn().mockResolvedValue(undefined);
+        const fetch304Mock = jest.fn().mockResolvedValue({ status: 304, data: "" });
+        const feed2 = await fetchAndParsePodcastFeed(rssUrl, 10, {
+            cacheDb: {
+                read: jest.fn().mockResolvedValue({
+                    ...cachedRecord,
+                    fetched_at: now - 10 * 60_000,
+                }),
+                write: writeMock,
+            },
+            fetchFeed: fetch304Mock,
+            now: () => now,
+        });
+        expect(feed2.episodes[0].title).toBe("Cached Ep 1");
+        expect(fetch304Mock).toHaveBeenCalledWith(
+            rssUrl,
+            expect.objectContaining({
+                allowNotModified: true,
+                headers: expect.objectContaining({ "If-None-Match": '"v1"' }),
+            })
+        );
+        expect(writeMock).toHaveBeenCalledTimes(1);
+
+        // Upstream timeout -> falls back to stale DB record
+        clearRegistryCache();
+        const feed3 = await fetchAndParsePodcastFeed(rssUrl, 10, {
+            cacheDb: {
+                read: jest.fn().mockResolvedValue({
+                    ...cachedRecord,
+                    fetched_at: now - 30 * 60_000,
+                }),
+                write: jest.fn(),
+            },
+            fetchFeed: jest.fn().mockRejectedValue(new Error("ETIMEDOUT")),
+            now: () => now,
+        });
+        expect(feed3.episodes[0].title).toBe("Cached Ep 1");
     });
 });
