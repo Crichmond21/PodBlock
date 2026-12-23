@@ -268,44 +268,67 @@ export function AudioPlayerBar({
     [duration, track]
   );
 
+  const togglePlayPauseRef = useRef(togglePlayPause);
+  togglePlayPauseRef.current = togglePlayPause;
+  const seekByRef = useRef(seekBy);
+  seekByRef.current = seekBy;
+  const seekToRef = useRef(seekTo);
+  seekToRef.current = seekTo;
+
+  const trackEpisodeId = track?.episode_id ?? null;
+  const trackTitle = track?.title ?? "";
+  const trackShow = track?.podcast_title ?? "";
+  const trackArtwork = track?.podcast_image_url ?? "";
+
   useEffect(() => {
-    if (!("mediaSession" in navigator) || !track) return;
+    if (!("mediaSession" in navigator) || !trackEpisodeId) return;
 
     navigator.mediaSession.metadata = new MediaMetadata({
-      title: track.title,
-      artist: track.podcast_title,
+      title: trackTitle,
+      artist: trackShow,
       album: "PodBlock",
-      artwork: track.podcast_image_url
-        ? [{ src: track.podcast_image_url, sizes: "512x512", type: "image/jpeg" }]
+      artwork: trackArtwork
+        ? [{ src: trackArtwork, sizes: "512x512", type: "image/jpeg" }]
         : [],
     });
 
-    navigator.mediaSession.setActionHandler("play", () => {
-      void togglePlayPause();
-    });
-    navigator.mediaSession.setActionHandler("pause", () => {
-      audioRef.current?.pause();
-    });
-    navigator.mediaSession.setActionHandler("seekbackward", (details) => {
-      seekBy(-(details.seekOffset ?? 15));
-    });
-    navigator.mediaSession.setActionHandler("seekforward", (details) => {
-      seekBy(details.seekOffset ?? 30);
-    });
-    navigator.mediaSession.setActionHandler("seekto", (details) => {
-      if (typeof details.seekTime === "number") {
-        seekTo(details.seekTime);
+    const actions: Array<
+      [MediaSessionAction, MediaSessionActionHandler | null]
+    > = [
+      ["play", () => void togglePlayPauseRef.current()],
+      ["pause", () => audioRef.current?.pause()],
+      ["seekbackward", () => seekByRef.current(-10)],
+      ["seekforward", () => seekByRef.current(10)],
+      ["previoustrack", () => seekByRef.current(-10)],
+      ["nexttrack", () => seekByRef.current(10)],
+      [
+        "seekto",
+        (details) => {
+          if (typeof details.seekTime === "number") {
+            seekToRef.current(details.seekTime);
+          }
+        },
+      ],
+    ];
+
+    for (const [action, handler] of actions) {
+      try {
+        navigator.mediaSession.setActionHandler(action, handler);
+      } catch {
+        // ignore unsupported media session actions
       }
-    });
+    }
 
     return () => {
-      navigator.mediaSession.setActionHandler("play", null);
-      navigator.mediaSession.setActionHandler("pause", null);
-      navigator.mediaSession.setActionHandler("seekbackward", null);
-      navigator.mediaSession.setActionHandler("seekforward", null);
-      navigator.mediaSession.setActionHandler("seekto", null);
+      for (const [action] of actions) {
+        try {
+          navigator.mediaSession.setActionHandler(action, null);
+        } catch {
+          // ignore unsupported media session actions
+        }
+      }
     };
-  }, [seekBy, seekTo, togglePlayPause, track]);
+  }, [trackArtwork, trackEpisodeId, trackShow, trackTitle]);
 
   useEffect(() => {
     if (!("mediaSession" in navigator)) return;
