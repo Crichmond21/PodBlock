@@ -47,6 +47,8 @@ functions:
       ASSETS_BUCKET_NAME: pod-block-transcription-assets
       COGNITO_USER_POOL_ID: !Ref PodBlockUserPool
       SUPERUSER_EMAIL: ${env:SUPERUSER_EMAIL, 'cman5687@gmail.com'}
+      SES_FROM_EMAIL: ${env:SES_FROM_EMAIL, ''}
+      APP_URL: 'https://podblock.carterrichmond.com'
       MAX_NEW_JOBS_PER_USER_PER_DAY: ${env:MAX_NEW_JOBS_PER_USER_PER_DAY, '20'}
     events:
       - httpApi:
@@ -324,6 +326,10 @@ resources:
                     - cognito-idp:AdminDisableUser
                   Resource:
                     - !GetAtt PodBlockUserPool.Arn
+                - Effect: Allow
+                  Action:
+                    - ses:SendEmail
+                  Resource: "*"
 
     ConsumerServiceRole:
       Type: AWS::IAM::Role

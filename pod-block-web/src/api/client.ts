@@ -400,15 +400,21 @@ export async function listAdminUsers(): Promise<AdminUser[]> {
   return Array.isArray(res.items) ? res.items : [];
 }
 
+export interface InviteAdminUserResult {
+  user: AdminUser;
+  invite_email_sent: boolean;
+  invite_email_error?: string;
+}
+
 export async function inviteAdminUser(
   email: string,
   role: UserRole
-): Promise<AdminUser> {
-  const res = await apiFetch<{ user: AdminUser }>("/admin/users", {
+): Promise<InviteAdminUserResult> {
+  const res = await apiFetch<InviteAdminUserResult>("/admin/users", {
     method: "POST",
     body: JSON.stringify({ email: email.trim().toLowerCase(), role }),
   });
-  return res.user;
+  return res;
 }
 
 export async function approveAdminUser(userId: string): Promise<AdminUser> {

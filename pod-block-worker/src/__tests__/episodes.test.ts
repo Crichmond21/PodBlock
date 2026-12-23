@@ -1,5 +1,6 @@
 import { processDlqEvent, parseDlqRecord } from "../entries/dlq";
 import {
+    createInviteUserAdminHandler,
     createListFlagsAdminHandler,
     createResolveFlagAdminHandler,
 } from "../restHandlers/admin.handler";
@@ -369,5 +370,96 @@ describe("Episode ad flagging & role visibility", () => {
         expect(resolveRes.statusCode).toBe(200);
         expect(JSON.parse(resolveRes.body!).remaining_flags).toEqual([]);
         expect(episode.ad_flags).toEqual([]);
+    });
+
+    it("invites a user, sends an SES invite email, and tolerates SES sandbox rejection", async () => {
+        const cognito = {
+            send: jest
+                .fn()
+                .mockResolvedValueOnce({
+                    User: {
+                        Username: "u-sub-1",
+                        Attributes: [{ Name: "sub", Value: "u-sub-1" }],
+                    },
+                })
+                .mockResolvedValueOnce({}),
+        };
+        const ses = { send: jest.fn().mockResolvedValue({}) };
+        const usersDb = {
+            read: jest.fn().mockResolvedValue(null),
+            write: jest.fn().mockResolvedValue(undefined),
+        };
+
+        const handler = createInviteUserAdminHandler({
+            cognito: cognito as any,
+            ses: ses as any,
+            usersDb: usersDb as any,
+            userPoolId: "us-east-1_pool",
+            fromEmail: "PodBlock <noreply@podblock.carterrichmond.com>",
+            appUrl: "https://podblock.carterrichmond.com",
+        });
+
+        const res = await handler.handle({
+            method: "POST",
+            path: "/admin/users",
+            pathParams: {},
+            auth: {
+                user_id: "admin-1",
+                email: "admin@example.com",
+                role: "admin",
+                status: "approved",
+            },
+            body: { email: "Friend@Example.com", role: "user" },
+        });
+
+        expect(res.statusCode).toBe(201);
+        const body = JSON.parse(res.body!);
+        expect(body.user.email).toBe("friend@example.com");
+        expect(body.invite_email_sent).toBe(true);
+        expect(ses.send).toHaveBeenCalledTimes(1);
+
+        // Sandbox / delivery error should still return 201 with invite_email_sent=false
+        const failingSes = {
+            send: jest
+                .fn()
+                .mockRejectedValue(new Error("Email address is not verified.")),
+        };
+        const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+            const cognito2 = {
+                send: jest
+                    .fn()
+                    .mockResolvedValueOnce({
+                        User: { Attributes: [{ Name: "sub", Value: "u-sub-2" }] },
+                    })
+                    .mockResolvedValueOnce({}),
+            };
+            const handler2 = createInviteUserAdminHandler({
+                cognito: cognito2 as any,
+                ses: failingSes as any,
+                usersDb: usersDb as any,
+                userPoolId: "us-east-1_pool",
+                fromEmail: "PodBlock <noreply@podblock.carterrichmond.com>",
+                appUrl: "https://podblock.carterrichmond.com",
+            });
+            const res2 = await handler2.handle({
+                method: "POST",
+                path: "/admin/users",
+                pathParams: {},
+                auth: {
+                    user_id: "admin-1",
+                    email: "admin@example.com",
+                    role: "admin",
+                    status: "approved",
+                },
+                body: { email: "unverified@example.com", role: "user" },
+            });
+            expect(res2.statusCode).toBe(201);
+            const body2 = JSON.parse(res2.body!);
+            expect(body2.invite_email_sent).toBe(false);
+            expect(body2.invite_email_error).toContain("not verified");
+        } finally {
+            warnSpy.mockRestore();
+        }
     });
 });

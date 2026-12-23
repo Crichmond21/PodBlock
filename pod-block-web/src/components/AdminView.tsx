@@ -83,14 +83,21 @@ export function AdminView({ me }: AdminViewProps) {
     setNotice(null);
 
     try {
-      const user = await inviteAdminUser(trimmed, role);
+      const { user, invite_email_sent, invite_email_error } =
+        await inviteAdminUser(trimmed, role);
       setUsers((prev) => {
         const others = prev.filter((u) => u.user_id !== user.user_id);
         return [...others, user].sort((a, b) => a.email.localeCompare(b.email));
       });
       setEmail("");
       setRole("user");
-      setNotice(`Invited ${user.email} (${user.role}).`);
+      setNotice(
+        invite_email_sent
+          ? `Invited ${user.email} (${user.role}) and sent invite email.`
+          : `Invited ${user.email} (${user.role}), but invite email was not sent${
+              invite_email_error ? ` (${invite_email_error})` : ""
+            }.`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to invite user.");
     } finally {

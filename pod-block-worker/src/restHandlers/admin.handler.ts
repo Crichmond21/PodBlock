@@ -7,6 +7,7 @@ import {
     AttributeType,
     CognitoIdentityProviderClient,
 } from "@aws-sdk/client-cognito-identity-provider";
+import { SendEmailCommand, SESv2Client } from "@aws-sdk/client-sesv2";
 import { randomBytes } from "crypto";
 import { z } from "zod";
 import { Episode } from "../types/episode";
@@ -20,6 +21,7 @@ import {
 } from "../utils/restHandler";
 
 const cognitoClient = new CognitoIdentityProviderClient({});
+const sesClient = new SESv2Client({});
 const usersDb = new DynamoDBHandler(UserProfileSchema, getUsersTableName());
 const episodeAdminDb = new DynamoDBHandler(
     Episode,
@@ -69,100 +71,201 @@ export const ListUsersAdminHandler: apiCallHandler = {
     },
 };
 
-export const InviteUserAdminHandler: apiCallHandler = {
-    path: "/admin/users",
-    method: "POST",
-    requireAdmin: true,
-    handle: async (ctx: ApiRequestContext) => {
-        try {
-            const parsed = InviteUserSchema.safeParse(ctx.body);
-            if (!parsed.success) {
-                return jsonResponse(400, {
-                    message: "Invalid invite request",
-                    errors: parsed.error.issues,
-                });
-            }
+export interface InviteUserAdminDeps {
+    cognito?: Pick<CognitoIdentityProviderClient, "send">;
+    ses?: Pick<SESv2Client, "send">;
+    usersDb?: Pick<DynamoDBHandler<typeof UserProfileSchema>, "read" | "write">;
+    userPoolId?: string;
+    fromEmail?: string;
+    appUrl?: string;
+}
 
-            const userPoolId = process.env.COGNITO_USER_POOL_ID;
-            if (!userPoolId) {
-                throw new Error("COGNITO_USER_POOL_ID environment variable not set");
-            }
+async function sendInviteEmail(
+    ses: Pick<SESv2Client, "send">,
+    fromEmail: string,
+    toEmail: string,
+    appUrl: string
+): Promise<{ sent: boolean; error?: string }> {
+    const cleanAppUrl = appUrl.replace(/\/+$/, "");
+    const subject = "You're invited to PodBlock";
+    const textBody = [
+        "You've been invited to PodBlock (ad-free podcasts).",
+        "",
+        `Sign in at: ${cleanAppUrl}`,
+        `Use your email address (${toEmail}) to receive a one-time login code — no password required.`,
+    ].join("\n");
+    const htmlBody = [
+        "<p>You've been invited to <strong>PodBlock</strong> (ad-free podcasts).</p>",
+        `<p><a href="${cleanAppUrl}">Open PodBlock</a> and sign in with <strong>${toEmail}</strong> to receive a one-time login code &mdash; no password required.</p>`,
+    ].join("");
 
-            const email = parsed.data.email.trim().toLowerCase();
-            let userSub: string | undefined;
+    try {
+        await ses.send(
+            new SendEmailCommand({
+                FromEmailAddress: fromEmail,
+                Destination: {
+                    ToAddresses: [toEmail],
+                },
+                Content: {
+                    Simple: {
+                        Subject: { Data: subject, Charset: "UTF-8" },
+                        Body: {
+                            Text: { Data: textBody, Charset: "UTF-8" },
+                            Html: { Data: htmlBody, Charset: "UTF-8" },
+                        },
+                    },
+                },
+            })
+        );
+        return { sent: true };
+    } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn(`Invite email failed for ${toEmail}:`, message);
+        return { sent: false, error: message };
+    }
+}
 
+export function createInviteUserAdminHandler(
+    deps: InviteUserAdminDeps = {}
+): apiCallHandler {
+    const cognito = deps.cognito ?? cognitoClient;
+    const ses = deps.ses ?? sesClient;
+    const db = deps.usersDb ?? usersDb;
+
+    return {
+        path: "/admin/users",
+        method: "POST",
+        requireAdmin: true,
+        handle: async (ctx: ApiRequestContext) => {
             try {
-                const created = await cognitoClient.send(
-                    new AdminCreateUserCommand({
-                        UserPoolId: userPoolId,
-                        Username: email,
-                        UserAttributes: [
-                            { Name: "email", Value: email },
-                            { Name: "email_verified", Value: "true" },
-                        ],
-                        MessageAction: "SUPPRESS",
-                    })
-                );
-                userSub = extractSub(
-                    created.User?.Attributes,
-                    created.User?.Username
-                );
-
-                // Move user out of FORCE_CHANGE_PASSWORD so passwordless EMAIL_OTP works immediately
-                await cognitoClient.send(
-                    new AdminSetUserPasswordCommand({
-                        UserPoolId: userPoolId,
-                        Username: email,
-                        Password: generatePermanentRandomPassword(),
-                        Permanent: true,
-                    })
-                );
-            } catch (err: any) {
-                if (err?.name !== "UsernameExistsException") {
-                    throw err;
+                const parsed = InviteUserSchema.safeParse(ctx.body);
+                if (!parsed.success) {
+                    return jsonResponse(400, {
+                        message: "Invalid invite request",
+                        errors: parsed.error.issues,
+                    });
                 }
-                const existingCognito = await cognitoClient.send(
-                    new AdminGetUserCommand({
-                        UserPoolId: userPoolId,
-                        Username: email,
-                    })
-                );
-                userSub = extractSub(
-                    existingCognito.UserAttributes,
-                    existingCognito.Username
-                );
-                await cognitoClient.send(
-                    new AdminEnableUserCommand({
-                        UserPoolId: userPoolId,
-                        Username: email,
-                    })
-                );
+
+                const userPoolId =
+                    deps.userPoolId ?? process.env.COGNITO_USER_POOL_ID;
+                if (!userPoolId) {
+                    throw new Error(
+                        "COGNITO_USER_POOL_ID environment variable not set"
+                    );
+                }
+
+                const email = parsed.data.email.trim().toLowerCase();
+                let userSub: string | undefined;
+
+                try {
+                    const created = await cognito.send(
+                        new AdminCreateUserCommand({
+                            UserPoolId: userPoolId,
+                            Username: email,
+                            UserAttributes: [
+                                { Name: "email", Value: email },
+                                { Name: "email_verified", Value: "true" },
+                            ],
+                            MessageAction: "SUPPRESS",
+                        })
+                    );
+                    userSub = extractSub(
+                        created.User?.Attributes,
+                        created.User?.Username
+                    );
+
+                    // Move user out of FORCE_CHANGE_PASSWORD so passwordless EMAIL_OTP works immediately
+                    await cognito.send(
+                        new AdminSetUserPasswordCommand({
+                            UserPoolId: userPoolId,
+                            Username: email,
+                            Password: generatePermanentRandomPassword(),
+                            Permanent: true,
+                        })
+                    );
+                } catch (err: any) {
+                    if (err?.name !== "UsernameExistsException") {
+                        throw err;
+                    }
+                    const existingCognito = await cognito.send(
+                        new AdminGetUserCommand({
+                            UserPoolId: userPoolId,
+                            Username: email,
+                        })
+                    );
+                    userSub = extractSub(
+                        existingCognito.UserAttributes,
+                        existingCognito.Username
+                    );
+                    await cognito.send(
+                        new AdminEnableUserCommand({
+                            UserPoolId: userPoolId,
+                            Username: email,
+                        })
+                    );
+                }
+
+                if (!userSub) {
+                    throw new Error(
+                        "Could not resolve Cognito sub for invited user"
+                    );
+                }
+
+                const existingProfile = await db.read({ user_id: userSub });
+                const now = new Date().toISOString();
+                const profile = {
+                    user_id: userSub,
+                    email,
+                    role: parsed.data.role,
+                    status: "approved" as const,
+                    invited_by: ctx.auth!.user_id,
+                    created_at: existingProfile?.created_at ?? now,
+                    updated_at: now,
+                };
+
+                await db.write(profile);
+
+                const fromEmail =
+                    deps.fromEmail ??
+                    process.env.SES_FROM_EMAIL?.trim() ??
+                    "";
+                const appUrl =
+                    deps.appUrl ??
+                    process.env.APP_URL?.trim() ??
+                    "https://podblock.carterrichmond.com";
+
+                let inviteEmailSent = false;
+                let inviteEmailError: string | undefined;
+                if (fromEmail) {
+                    const emailRes = await sendInviteEmail(
+                        ses,
+                        fromEmail,
+                        email,
+                        appUrl
+                    );
+                    inviteEmailSent = emailRes.sent;
+                    inviteEmailError = emailRes.error;
+                } else {
+                    inviteEmailError = "SES_FROM_EMAIL is not configured";
+                }
+
+                return jsonResponse(201, {
+                    user: profile,
+                    invite_email_sent: inviteEmailSent,
+                    ...(inviteEmailError
+                        ? { invite_email_error: inviteEmailError }
+                        : {}),
+                });
+            } catch (error) {
+                console.error("Error inviting user:", error);
+                return jsonResponse(500, { message: "Internal Server Error" });
             }
+        },
+    };
+}
 
-            if (!userSub) {
-                throw new Error("Could not resolve Cognito sub for invited user");
-            }
-
-            const existingProfile = await usersDb.read({ user_id: userSub });
-            const now = new Date().toISOString();
-            const profile = {
-                user_id: userSub,
-                email,
-                role: parsed.data.role,
-                status: "approved" as const,
-                invited_by: ctx.auth!.user_id,
-                created_at: existingProfile?.created_at ?? now,
-                updated_at: now,
-            };
-
-            await usersDb.write(profile);
-            return jsonResponse(201, { user: profile });
-        } catch (error) {
-            console.error("Error inviting user:", error);
-            return jsonResponse(500, { message: "Internal Server Error" });
-        }
-    },
-};
+export const InviteUserAdminHandler: apiCallHandler =
+    createInviteUserAdminHandler();
 
 export const ApproveUserAdminHandler: apiCallHandler = {
     path: "/admin/users/{userId}/approve",
