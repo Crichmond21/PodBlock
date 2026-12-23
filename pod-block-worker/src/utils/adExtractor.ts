@@ -680,22 +680,26 @@ async function invokeAdExtractionPromptLoop(
         }
 
         const resolved: AdInterval[] = [];
-        let rangeError: string | null = null;
+        const skippedOutOfRange: string[] = [];
 
         for (const item of parsed.data.ad_intervals) {
             if (
                 item.startSegmentId < bounds.startSegmentId ||
                 item.endSegmentId > bounds.endSegmentId
             ) {
-                rangeError = `Segment range #${item.startSegmentId}..#${item.endSegmentId} is outside window bounds [#${bounds.startSegmentId}..#${bounds.endSegmentId}].`;
-                break;
+                skippedOutOfRange.push(
+                    `#${item.startSegmentId}..#${item.endSegmentId}`
+                );
+                continue;
             }
 
             const rawStartSeg = segmentsById.get(item.startSegmentId);
             const endSeg = segmentsById.get(item.endSegmentId);
             if (!rawStartSeg || !endSeg) {
-                rangeError = `Segment ID #${!rawStartSeg ? item.startSegmentId : item.endSegmentId} does not exist in this transcript.`;
-                break;
+                skippedOutOfRange.push(
+                    `#${!rawStartSeg ? item.startSegmentId : item.endSegmentId}`
+                );
+                continue;
             }
             const startSeg = snapStartSegmentToLeadIn(
                 segmentsById,
@@ -713,9 +717,14 @@ async function invokeAdExtractionPromptLoop(
             });
         }
 
-        if (rangeError) {
-            lastError = rangeError;
-            continue;
+        if (skippedOutOfRange.length > 0) {
+            if (attempt < maxAttempts) {
+                lastError = `Segment range ${skippedOutOfRange.join(", ")} is outside window bounds [#${bounds.startSegmentId}..#${bounds.endSegmentId}]. Every ID MUST be strictly inside [#${bounds.startSegmentId}..#${bounds.endSegmentId}]; omit or fix out-of-range items.`;
+                continue;
+            }
+            console.warn(
+                `${failureContext}: dropping out-of-bounds segment item(s) ${skippedOutOfRange.join(", ")} on final attempt (keeping ${resolved.length} valid interval(s) in [#${bounds.startSegmentId}..#${bounds.endSegmentId}]).`
+            );
         }
 
         return {

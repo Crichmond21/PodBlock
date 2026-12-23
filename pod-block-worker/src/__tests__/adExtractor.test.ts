@@ -843,4 +843,72 @@ describe("adExtractor", () => {
         expect(result.ad_intervals[0].adType).toBe("dynamic_insertion");
         expect(result.ad_intervals[0].startSeconds).toBe(0);
     });
+
+    it("drops persistently out-of-bounds hallucinated IDs on the final attempt while preserving valid intervals", async () => {
+        const mockClient = {
+            send: jest.fn().mockResolvedValue({
+                stopReason: "tool_use",
+                usage: { inputTokens: 250, outputTokens: 50 },
+                output: {
+                    message: {
+                        role: "assistant",
+                        content: [
+                            {
+                                toolUse: {
+                                    toolUseId: "tu-oob",
+                                    name: "record_ad_intervals",
+                                    input: {
+                                        ad_intervals: [
+                                            {
+                                                startSegmentId: 1,
+                                                endSegmentId: 2,
+                                                confidence: "high",
+                                                adType: "host_read",
+                                                sponsor: "Acme VPN",
+                                                reason: "Valid sponsor read",
+                                            },
+                                            {
+                                                startSegmentId: 1044,
+                                                endSegmentId: 1044,
+                                                confidence: "high",
+                                                adType: "host_read",
+                                                sponsor: "Ghost",
+                                                reason: "Hallucinated ID",
+                                            },
+                                        ],
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                },
+            }),
+        };
+
+        const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+            const result = await extractAdIntervals(sampleTranscription, {
+                maxAttemptsPerWindow: 2,
+                refineBoundaries: false,
+                preRollSnapSeconds: 0,
+                client: mockClient as any,
+            });
+            expect(mockClient.send).toHaveBeenCalledTimes(2);
+            expect(result.ad_intervals).toEqual([
+                {
+                    startSeconds: 10,
+                    endSeconds: 80,
+                    confidence: "high",
+                    adType: "host_read",
+                    sponsor: "Acme VPN",
+                    reason: "Valid sponsor read",
+                },
+            ]);
+            expect(warnSpy).toHaveBeenCalledWith(
+                expect.stringContaining("#1044..#1044")
+            );
+        } finally {
+            warnSpy.mockRestore();
+        }
+    });
 });
