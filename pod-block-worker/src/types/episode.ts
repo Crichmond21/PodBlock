@@ -36,6 +36,15 @@ export const AdExtractionResultSchema = z.object({
 
 export type AdExtractionResult = z.infer<typeof AdExtractionResultSchema>;
 
+export const AudioKeepSegmentSchema = z.object({
+    startSeconds: z.number().nonnegative(),
+    endSeconds: z.number().positive(),
+}).refine((seg) => seg.endSeconds > seg.startSeconds, {
+    message: "endSeconds must be greater than startSeconds"
+});
+
+export type AudioKeepSegment = z.infer<typeof AudioKeepSegmentSchema>;
+
 export const Episode = z.object({
     title: z.string(),
     description: z.string(),
@@ -54,6 +63,8 @@ export const Episode = z.object({
         transactionStatus.Succeess,
         transactionStatus.ExtractingAds,
         transactionStatus.AdsExtracted,
+        transactionStatus.RemovingAds,
+        transactionStatus.Completed,
         transactionStatus.Error,
         transactionStatus.Cancelled
     ]).default(transactionStatus.NotStarted),
@@ -78,6 +89,13 @@ export const Episode = z.object({
         inputTokens: z.number().int().nonnegative(),
         outputTokens: z.number().int().nonnegative()
     }).optional(),
+
+    // Clean audio stitching fields
+    clean_audio_s3_path: z.string().optional(),
+    clean_audio_duration_seconds: z.number().nonnegative().optional(),
+    ads_removed_seconds: z.number().nonnegative().optional(),
+    kept_audio_segments: z.array(AudioKeepSegmentSchema).optional(),
+    ad_removal_completed_at: z.string().datetime().optional(),
 
     error_message: z.string().optional()
 }).passthrough();

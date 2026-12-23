@@ -1,4 +1,5 @@
 import { S3Client, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
+import { SQSClient, SendMessageCommand } from "@aws-sdk/client-sqs";
 import { SQSRecord } from "aws-lambda";
 import { Readable } from "stream";
 import * as z from "zod";
@@ -12,6 +13,7 @@ import { DynamoDBHandler } from "../utils/dynamoDBHandler";
 import { sqsHandler, transactionStatus } from "../utils/transactionHandler";
 
 const s3Client = new S3Client({});
+const sqsClient = new SQSClient({});
 const episodeDb = new DynamoDBHandler(Episode, "PodBlock-Episode");
 const ASSETS_BUCKET = "pod-block-transcription-assets";
 
@@ -119,6 +121,31 @@ export const extractEpisodeAds = async (
                 ad_extraction_completed_at: completedAt,
                 ad_extraction_usage: extractionResult.usage,
             }
+        );
+
+        const queueUrl = process.env.QUEUE_URL;
+        if (!queueUrl) {
+            throw new Error("QUEUE_URL environment variable not set");
+        }
+
+        console.log(`[${episodeId}] Dispatching Podcast:RemoveAds`);
+        await sqsClient.send(
+            new SendMessageCommand({
+                QueueUrl: queueUrl,
+                MessageBody: JSON.stringify({
+                    episodeId,
+                    podcastId,
+                    s3KeyPrefix,
+                    audioS3Key: `${s3KeyPrefix}/audio.mp3`,
+                    adIntervalsS3Key,
+                }),
+                MessageAttributes: {
+                    eventType: {
+                        StringValue: "Podcast:RemoveAds",
+                        DataType: "String",
+                    },
+                },
+            })
         );
 
         console.log(

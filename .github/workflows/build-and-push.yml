@@ -10,6 +10,7 @@ on:
     paths:
       - 'pod-block-worker/**'
       - '.github/workflows/build-and-push.yml'
+  workflow_dispatch:
 
 env:
   AWS_REGION: us-east-1

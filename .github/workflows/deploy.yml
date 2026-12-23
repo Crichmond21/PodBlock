@@ -1,13 +1,21 @@
 name: Deploy Lambda Functions
 
 on:
-  workflow_run:
-    workflows: ["Build and Push Docker Images to ECR"]
-    types:
-      - completed
+  push:
     branches:
       - main
       - master
+    tags:
+      - 'v*'
+    paths:
+      - 'pod-block-worker/**'
+      - '.github/workflows/build-and-push.yml'
+      - '.github/workflows/deploy.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
 
 env:
   AWS_REGION: us-east-1
@@ -15,8 +23,37 @@ env:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
     steps:
+      - name: Wait for image build on this commit
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          RUN_ID=""
+          for i in $(seq 1 30); do
+            RUN_ID=$(gh run list \
+              --repo "${{ github.repository }}" \
+              --workflow build-and-push.yml \
+              --commit "${{ github.sha }}" \
+              --limit 1 \
+              --json databaseId \
+              --jq '.[0].databaseId // empty')
+            if [ -n "$RUN_ID" ]; then
+              break
+            fi
+            echo "Waiting for build-and-push.yml run on ${{ github.sha }} ($i/30)..."
+            sleep 5
+          done
+
+          if [ -z "$RUN_ID" ]; then
+            echo "Timed out waiting for build-and-push.yml run to start"
+            exit 1
+          fi
+
+          echo "Watching build-and-push.yml run $RUN_ID..."
+          gh run watch "$RUN_ID" --repo "${{ github.repository }}" --exit-status
+
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -27,7 +64,7 @@ jobs:
 
       - name: Install dependencies
         working-directory: ./pod-block-worker
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Deploy Lambda functions
         working-directory: ./pod-block-worker

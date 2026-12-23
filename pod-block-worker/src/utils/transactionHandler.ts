@@ -9,6 +9,8 @@ export enum transactionStatus {
     Succeess = "Succeess",
     ExtractingAds = "ExtractingAds",
     AdsExtracted = "AdsExtracted",
+    RemovingAds = "RemovingAds",
+    Completed = "Completed",
     Error = "Error",
     Cancelled = "Cancelled",
 }
