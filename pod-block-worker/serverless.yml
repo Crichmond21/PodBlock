@@ -10,7 +10,8 @@ provider:
         - http://localhost:5173
         - http://localhost:3000
         - https://dojz53ih2wr41.cloudfront.net
-        - ${env:CORS_ALLOWED_ORIGIN, 'https://dojz53ih2wr41.cloudfront.net'}
+        - https://podblock.carterrichmond.com
+        - ${env:CORS_ALLOWED_ORIGIN, 'https://podblock.carterrichmond.com'}
       allowedHeaders:
         - Authorization
         - Content-Type
