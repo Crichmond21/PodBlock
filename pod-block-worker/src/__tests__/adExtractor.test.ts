@@ -911,4 +911,89 @@ describe("adExtractor", () => {
             warnSpy.mockRestore();
         }
     });
+
+    it("instructs Pass 2 to include thematic contrast setups preceding sponsor reads", async () => {
+        const contrastTrans: NormalizedTranscription = {
+            durationSeconds: 1200,
+            text: "Anyway, that is wild. We talk a lot about cars. But it hit me, protect your family with ethos.com/cars.",
+            segments: [
+                { id: 0, start: 928, end: 929.9, text: "Anyway, that is wild." },
+                { id: 1, start: 929.92, end: 941, text: "We talk a lot on the show about protecting our cars." },
+                { id: 2, start: 941, end: 982.6, text: "The thing I really need to look after is my family at ethos.com/cars." },
+            ],
+        };
+        const mockClient = {
+            send: jest
+                .fn()
+                .mockResolvedValueOnce({
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 150, outputTokens: 30 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "p1-c",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 2,
+                                                    endSegmentId: 2,
+                                                    confidence: "high",
+                                                    adType: "host_read",
+                                                    sponsor: "Ethos",
+                                                    reason: "Ethos CTA",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                })
+                .mockResolvedValueOnce({
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 120, outputTokens: 35 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "p2-c",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 1,
+                                                    endSegmentId: 2,
+                                                    confidence: "high",
+                                                    adType: "host_read",
+                                                    sponsor: "Ethos",
+                                                    reason: "Thematic contrast setup + Ethos CTA",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                }),
+        };
+
+        const result = await extractAdIntervals(contrastTrans, {
+            client: mockClient as any,
+        });
+
+        // Assert Pass 2 system prompt explicitly asks to preserve thematic contrast setups
+        const pass2Cmd = mockClient.send.mock.calls[1][0];
+        const pass2System = pass2Cmd.input.system.map((s: any) => s.text).join("\n");
+        expect(pass2System).toMatch(/thematic contrast setup/i);
+        expect(result.ad_intervals[0].startSeconds).toBe(929.92);
+        expect(result.ad_intervals[0].endSeconds).toBe(982.6);
+    });
 });
