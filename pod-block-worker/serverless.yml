@@ -148,11 +148,13 @@ functions:
     timeout: 900
     memorySize: 3008
     ephemeralStorageSize: 2048
-    architecture: x86_64
+    architecture: arm64
     environment:
       QUEUE_URL: !Ref PodcastQueue
       AD_EXTRACTION_MODEL_ID: ${env:AD_EXTRACTION_MODEL_ID, 'us.amazon.nova-lite-v1:0'}
       AD_REMOVAL_MIN_CONFIDENCE: ${env:AD_REMOVAL_MIN_CONFIDENCE, 'low'}
+      WHISPER_BEAM_SIZE: ${env:WHISPER_BEAM_SIZE, '1'}
+      WHISPER_BEST_OF: ${env:WHISPER_BEST_OF, '1'}
     events:
       - sqs:
           arn: "arn:aws:sqs:us-east-1:${aws:accountId}:pod-block-podcast-queue"
@@ -361,6 +363,7 @@ resources:
                     - s3:GetObject
                     - s3:PutObject
                     - s3:PutObjectTagging
+                    - s3:DeleteObject
                   Resource: "arn:aws:s3:::pod-block-transcription-assets/*"
                 - Effect: Allow
                   Action:
