@@ -228,7 +228,7 @@ export async function safeFetchText(
     options: SafeDownloadOptions & { headers?: Record<string, string> } = {}
 ): Promise<string> {
     const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
-    const maxBytes = options.maxBytes ?? 5 * 1024 * 1024; // 5 MB
+    const maxBytes = options.maxBytes ?? 25 * 1024 * 1024; // 25 MB
     const timeoutMs = options.timeoutMs ?? 10_000;
     const dnsLookup = options.dnsLookup ?? defaultDnsLookup;
 

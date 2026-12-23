@@ -760,6 +760,7 @@ select:focus {
 .modal-body {
   padding: 14px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding-bottom: calc(24px + env(safe-area-inset-bottom));
 }
 
@@ -850,6 +851,7 @@ select:focus {
   flex-direction: column;
   padding: 14px 16px calc(24px + env(safe-area-inset-bottom));
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .player-sheet-inner {

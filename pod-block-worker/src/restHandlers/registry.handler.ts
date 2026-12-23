@@ -271,8 +271,8 @@ export const FetchPodcastFeedHandler: apiCallHandler = {
             let xml: string;
             try {
                 xml = await safeFetchText(rssUrl, {
-                    timeoutMs: 10_000,
-                    maxBytes: 5 * 1024 * 1024,
+                    timeoutMs: 12_000,
+                    maxBytes: 25 * 1024 * 1024,
                     headers: {
                         Accept: "application/rss+xml, application/xml, text/xml, */*",
                         "User-Agent": "PodBlock/1.0",
