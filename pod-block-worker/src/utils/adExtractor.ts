@@ -374,6 +374,7 @@ export function normalizeAndMergeAdIntervals(
     const normalizedShowTitle = opts.podcastTitle?.trim().toLowerCase();
 
     const cleaned: AdInterval[] = [];
+    const preMergeMinDuration = Math.min(2.0, minDurationSeconds);
 
     for (const item of intervals) {
         if (CONFIDENCE_RANK[item.confidence] < minConfidenceRank) {
@@ -387,7 +388,7 @@ export function normalizeAndMergeAdIntervals(
                 : item.endSeconds;
         const endSeconds = Number(rawEnd.toFixed(3));
 
-        if (endSeconds - startSeconds < minDurationSeconds) {
+        if (endSeconds - startSeconds < preMergeMinDuration) {
             continue;
         }
 
@@ -450,17 +451,21 @@ export function normalizeAndMergeAdIntervals(
         }
     }
 
+    const finalMerged = merged.filter(
+        (m) => m.endSeconds - m.startSeconds >= minDurationSeconds
+    );
+
     const preRollSnapSeconds = opts.preRollSnapSeconds ?? 0;
     if (
         preRollSnapSeconds > 0 &&
-        merged.length > 0 &&
-        merged[0].startSeconds > 0 &&
-        merged[0].startSeconds <= preRollSnapSeconds
+        finalMerged.length > 0 &&
+        finalMerged[0].startSeconds > 0 &&
+        finalMerged[0].startSeconds <= preRollSnapSeconds
     ) {
-        merged[0].startSeconds = 0;
+        finalMerged[0].startSeconds = 0;
     }
 
-    return merged;
+    return finalMerged;
 }
 
 function buildPrompts(
@@ -480,8 +485,8 @@ function buildPrompts(
         "If an interval has NO explicit advertiser CTA, broadcast commercial pitch, or sponsorship phrasing, omit it. Every `host_read`, `promo`, or `sponsor_mention` MUST identify the real advertiser in `sponsor`.",
         "Strict exclusions — NEVER mark any of the following as ads:",
         "- The podcast's own show name, title, host introductions, or episode sign-offs (e.g. 'This is [Show Name]', 'Thanks for listening', 'See you next week').",
-        "- Inside jokes, sarcastic/parody 'brought to you by' shoutouts to hosts/friends/crew, humorous fake business ideas, or passing jokes without a real commercial offer.",
-        "- Hosts giving their own contact email to ask listeners to lend them a vehicle/item to review, or casual episode discussion bridging between distant mentions (never merge two distant mentions across unrelated conversation into one interval).",
+        "- Inside jokes, sarcastic/parody 'brought to you by' shoutouts to hosts/friends/crew (e.g. 'The questions are brought to you by [co-host/staff] personally'), humorous fake business ideas, or passing jokes without a real paid third-party offer.",
+        "- Hosts giving their own or a staff member's contact email (e.g. 'Sean at carsandbids.com, send us a note, we'll come review your pickup truck') asking listeners to lend vehicles or submit Q&A questions—listener/editorial outreach is NEVER an ad. Also never mark casual passing mentions of the show's own site, or bridge two distant mentions across unrelated conversation.",
         "- Normal conversation, reviews, opinions, or buying/selling/pricing advice about cars, gear, books, industries, policies, or topics related to the show—never treat hosts discussing what a vehicle or item costs or recommending a product in conversation as a paid ad.",
         "- Speculative or 'implied' CTAs from non-commercial discussion or jokes about future guests.",
         "Use Show Name, Episode Title, and Episode Description as grounding context: match transcript `[timestamp]` markers against timestamped non-sponsor chapters in Episode Description—EXCEPT note that RSS `CHAPTERS:` timestamps (such as `00:00:00`) do NOT account for dynamically inserted pre-roll or mid-roll ads, so NEVER skip a spoken `[00:00]` commercial because a static chapter starts at `00:00:00`. Conversely, explicit sponsors listed in the description confirm real sponsor reads ONLY when that sponsor/offer is actually spoken in those transcript segments (never infer or hallucinate a sponsor from metadata alone).",
@@ -798,18 +803,30 @@ function buildIntervalRefinementPrompt(
     repairError?: string,
     jsonOnlyFallback: boolean = false
 ): { system: string; user: string } {
-    const system = [
-        "You are refining the exact start and end segment boundaries of ONE confirmed podcast advertisement.",
-        "Host-read ads VERY OFTEN begin with a 15–45 second personal story, thematic contrast setup, anecdote, teaser question, or transition BEFORE the sponsor or URL is named (e.g. 'We talk a lot on the show about [topic]... but when [event], it hit me...', 'Everybody's got that one person they can never shop for...', 'Here's something that never made sense to me about regular car insurance...', 'If you're listing a car on...', 'Folks taking a break...').",
-        "Rules for returning the refined `ad_intervals` array (containing this advertisement cleanly):",
-        "1. Walk BACKWARD line by line before the confirmed sponsor pitch to find the EXACT FIRST sentence where the previous episode topic finishes (often signaled by a short wrap-up reaction like 'Crazy. Yikes.', 'Yeah.', 'Anyway.') and the host begins this ad's opening hook, thematic contrast setup, story, or transition. ALWAYS include the entire setup monologue even when it references show topics/cars/jokes as a lead-in contrast before naming the sponsor (for instance, 'We talk a lot on the show about protecting our cars... but when X happened, it hit me — the thing I need to look after isn't just in the garage').",
-        "2. Walk FORWARD to the exact closing sentence of this ad (URL, promo code, 'terms and conditions apply', 'thanks for supporting...') right BEFORE episode content or another separate topic begins.",
-        "3. Keep genuine advertisements and do NOT drop real sponsor pitches. HOWEVER, return an EMPTY `ad_intervals` array if this zoomed window is clearly a FALSE POSITIVE (such as hosts giving an email like 'Sean at carsandbids.com' asking to borrow a viewer's car for a review, brief passing Q&A remarks without a sponsor pitch, or if the named sponsor isn't pitched in these lines at all).",
-        "4. If the confirmed item is ONLY a brief sponsor intro shoutout right before host Q&A or show conversation (e.g. 'The questions are brought to you by Sean at carsandbids.com'), STOP `endSegmentId` immediately after that sponsor shoutout and exclude the conversation/questions that follow.",
-        "5. IMPORTANT — Do NOT swallow prior episode discussion! Multi-host conversation still debating the previous news story, car review, travel, or Q&A belongs to the episode. Start `startSegmentId` cleanly at the very first sentence of the ad's own transition, hook, or thematic setup monologue after the prior topic wraps up.",
-        "6. If the Pass-1 range accidentally spans across unrelated episode discussion or an editorial shoutout (such as hosts giving an email to borrow a listener's car for a review) alongside a separate sponsor read, return ONLY the genuine advertisement interval(s) and exclude the unrelated conversation or editorial shoutout.",
-        `Respond strictly via the ${TOOL_NAME} tool (or valid JSON if tool invocation is disabled).`,
-    ].join("\n");
+    const isDynamic = interval.adType === "dynamic_insertion";
+    const system = isDynamic
+        ? [
+              "You are trimming the exact start and end boundaries of ONE dynamically inserted external broadcast commercial (`dynamic_insertion`).",
+              "External dynamic commercials often start with 1–6 teaser or jingle lines BEFORE naming the brand (e.g. 'Finish your essay a day early... Finally folded that laundry... Parallel parked on the first try... celebrate with an ice-cold Coca-Cola!').",
+              "However, external dynamic commercials NEVER include the podcast hosts' conversation, inside jokes, merch banter, or episode sign-offs ('Goodbye, everyone', 'Goodbye', 'Bye-bye') right before the commercial starts.",
+              "Rules:",
+              "1. Include ALL opening teaser/jingle lines belonging to the external commercial itself (walking backward if Pass 1 caught only the brand tagline), while STRICTLY stopping after any preceding host conversation, inside jokes, or 'Goodbye' sign-offs.",
+              "2. Set `endSegmentId` cleanly to include the final tagline/CTA line at the closing edge of the external commercial (e.g. 'Enjoy Coca-Cola!', 'Visit FeedingAmerica.org/holiday'), stopping before any host talk afterward.",
+              "3. Keep `adType=\"dynamic_insertion\"` and identify the external brand/campaign in `sponsor`.",
+              `Respond strictly via the ${TOOL_NAME} tool (or valid JSON if tool invocation is disabled).`,
+          ].join("\n")
+        : [
+              "You are refining the exact start and end segment boundaries of ONE confirmed podcast advertisement.",
+              "Host-read ads VERY OFTEN begin with a 15–45 second personal story, thematic contrast setup, anecdote, teaser question, or transition BEFORE the sponsor or URL is named (e.g. 'We talk a lot on the show about [topic]... but when [event], it hit me...', 'Everybody's got that one person they can never shop for...', 'Here's something that never made sense to me about regular car insurance...', 'If you're listing a car on...', 'Folks taking a break...').",
+              "Rules for returning the refined `ad_intervals` array (containing this advertisement cleanly):",
+              "1. Walk BACKWARD line by line before the confirmed sponsor pitch to find the EXACT FIRST sentence where the previous episode topic finishes (often signaled by a short wrap-up reaction like 'Crazy. Yikes.', 'Yeah.', 'Anyway.') and the host begins this ad's opening hook, thematic contrast setup, story, or transition. ALWAYS include the entire setup monologue even when it references show topics/cars/jokes as a lead-in contrast before naming the sponsor (for instance, 'We talk a lot on the show about protecting our cars... but when X happened, it hit me — the thing I need to look after isn't just in the garage').",
+              "2. Walk FORWARD to the exact closing sentence of this ad (URL, promo code, 'terms and conditions apply', 'thanks for supporting...') right BEFORE episode content or another separate topic begins.",
+              "3. First verify this zoomed window is genuinely a paid ad or external promotion. Return an EMPTY `ad_intervals` array [] if it is a FALSE POSITIVE—for example: hosts sharing an editorial email asking listeners to write in or lend a vehicle for review (e.g. 'Sean at carsandbids.com, send us a note, we'll come review your pickup truck'), hosts joking that Q&A is 'brought to you by [co-host] personally', brief passing mentions of their own site during Q&A, or if no real product/service sponsor is actually pitched.",
+              "4. If the confirmed item includes normal episode discussion or a joke transition right after a genuine sponsor pitch, STOP `endSegmentId` immediately after the genuine sponsor pitch.",
+              "5. IMPORTANT — Do NOT swallow prior episode discussion! Multi-host conversation still debating the previous news story, car review, travel, or Q&A belongs to the episode. Start `startSegmentId` cleanly at the very first sentence of the ad's own transition, hook, or thematic setup monologue after the prior topic wraps up.",
+              "6. If the Pass-1 range accidentally spans across unrelated episode discussion or an editorial shoutout (such as hosts giving an email to borrow a listener's car for a review) alongside a separate sponsor read, return ONLY the genuine advertisement interval(s) and exclude the unrelated conversation or editorial shoutout.",
+              `Respond strictly via the ${TOOL_NAME} tool (or valid JSON if tool invocation is disabled).`,
+          ].join("\n");
 
     const lines = [
         podcastTitle ? `Show Name: ${podcastTitle}` : null,
@@ -888,33 +905,10 @@ async function refineSingleIntervalBoundaries(
                 )
         );
 
-        // Allow Pass 2 to discard obvious false positives (e.g. hallucinated sponsor not present in
-        // the text, or sub-15s Q&A passing remarks Pass 2 explicitly rejected as non-ads).
+        // Trust Pass 2 when it explicitly rejects a zoomed window as a false positive (e.g. listener
+        // email outreach or passing banter) instead of reverting to the raw Pass-1 interval.
         if (result.intervals.length === 0) {
-            const rawText = windowSegments
-                .filter(
-                    (s) =>
-                        s.end > interval.startSeconds &&
-                        s.start < interval.endSeconds
-                )
-                .map((s) => s.text)
-                .join(" ")
-                .toLowerCase();
-            const normalizedText = rawText.replace(/[^a-z0-9]/g, "");
-            const sponsorTokens = (interval.sponsor ?? "")
-                .toLowerCase()
-                .split(/[\s,/&]+/)
-                .map((t) => t.replace(/[^a-z0-9]/g, ""))
-                .filter((t) => t.length >= 4);
-            const sponsorMatchedInText =
-                sponsorTokens.length > 0 &&
-                sponsorTokens.some((tok) => normalizedText.includes(tok));
-            const duration = interval.endSeconds - interval.startSeconds;
-
-            if (!sponsorMatchedInText || duration < 15) {
-                return { intervals: [], usage: result.usage };
-            }
-            return { intervals: [interval], usage: result.usage };
+            return { intervals: [], usage: result.usage };
         }
 
         const overlapsOriginal = result.intervals.some(
@@ -1076,6 +1070,14 @@ export async function extractAdIntervals(
         totalUsage.outputTokens += result.usage.outputTokens;
     }
 
+    const minDurationSeconds = options.minDurationSeconds ?? 16.0;
+
+    // Keep Pass-1 minDuration lenient (5s) so Pass 2 can expand short DAI/tagline hits backward
+    // into their jingle/story hooks before enforcing the full 16s minimum duration post-Pass-2.
+    const pass1MinDuration = refineBoundaries
+        ? Math.min(5.0, minDurationSeconds)
+        : minDurationSeconds;
+
     const filteredPass1 = normalizeAndMergeAdIntervals(
         rawIntervals.filter((interval) =>
             intervalHasCommercialSignal(orderedSegments, interval)
@@ -1083,7 +1085,8 @@ export async function extractAdIntervals(
         {
             durationSeconds: transcription.durationSeconds,
             minConfidence: options.minConfidence ?? "medium",
-            minDurationSeconds: options.minDurationSeconds ?? 6.0,
+            minDurationSeconds: pass1MinDuration,
+            mergeGapSeconds: 6.0,
             podcastTitle: options.podcastTitle,
             requireSponsorForNonDynamic: true,
         }
@@ -1111,9 +1114,9 @@ export async function extractAdIntervals(
             totalUsage.outputTokens += preRoll.usage.outputTokens;
         }
         for (const interval of filteredPass1) {
-            // Dynamic-insertion commercials don't have a host-read story lead-in; Pass-2 story
-            // walking tends to pull adjacent show banter in or mislabel them as host_read.
-            if (interval.adType === "dynamic_insertion") {
+            // Preserve 0:00 pre-roll dynamic insertions directly; refine mid/post-roll DAI
+            // only via the strict dynamic trimmer so host sign-offs aren't pulled in.
+            if (interval.adType === "dynamic_insertion" && interval.startSeconds === 0) {
                 refinedList.push(interval);
                 continue;
             }
@@ -1139,7 +1142,7 @@ export async function extractAdIntervals(
     const ad_intervals = normalizeAndMergeAdIntervals(finalRaw, {
         durationSeconds: transcription.durationSeconds,
         minConfidence: options.minConfidence ?? "medium",
-        minDurationSeconds: options.minDurationSeconds ?? 6.0,
+        minDurationSeconds,
         mergeGapSeconds: 6.0,
         podcastTitle: options.podcastTitle,
         requireSponsorForNonDynamic: true,

@@ -996,4 +996,200 @@ describe("adExtractor", () => {
         expect(result.ad_intervals[0].startSeconds).toBe(929.92);
         expect(result.ad_intervals[0].endSeconds).toBe(982.6);
     });
+
+    it("enforces 16s minimum duration post-Pass-2 while keeping Pass-1 expansion and merged back-to-back DAI spots", async () => {
+        const trans: NormalizedTranscription = {
+            durationSeconds: 300,
+            text: "Intro. Cola part 1. Enjoy Cola. Feeding America holiday. Host show. Questions by Sean at site.com. End.",
+            segments: [
+                { id: 0, start: 0, end: 20, text: "Enjoy Coca-Cola!" },
+                { id: 1, start: 22, end: 34, text: "Donate at FeedingAmerica.org/holiday." },
+                { id: 2, start: 35, end: 150, text: "Main show talk." },
+                { id: 3, start: 150, end: 161, text: "Questions brought to you by Sean at carsandbids.com." },
+                { id: 4, start: 161, end: 300, text: "More Q and A." },
+            ],
+        };
+        const mockClient = {
+            send: jest
+                .fn()
+                .mockResolvedValueOnce({
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 200, outputTokens: 50 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "p1-mix",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 0,
+                                                    endSegmentId: 0,
+                                                    confidence: "high",
+                                                    adType: "dynamic_insertion",
+                                                    sponsor: "Coca-Cola",
+                                                    reason: "DAI 1",
+                                                },
+                                                {
+                                                    startSegmentId: 1,
+                                                    endSegmentId: 1,
+                                                    confidence: "high",
+                                                    adType: "dynamic_insertion",
+                                                    sponsor: "Feeding America",
+                                                    reason: "DAI 2",
+                                                },
+                                                {
+                                                    startSegmentId: 3,
+                                                    endSegmentId: 3,
+                                                    confidence: "high",
+                                                    adType: "host_read",
+                                                    sponsor: "Sean",
+                                                    reason: "11s Q&A joke",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                })
+                .mockResolvedValueOnce({
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 100, outputTokens: 20 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "p2-sean",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 3,
+                                                    endSegmentId: 3,
+                                                    confidence: "high",
+                                                    adType: "host_read",
+                                                    sponsor: "Sean",
+                                                    reason: "11s Q&A joke",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                }),
+        };
+
+        const result = await extractAdIntervals(trans, {
+            client: mockClient as any,
+        });
+
+        expect(result.ad_intervals).toEqual([
+            {
+                startSeconds: 0,
+                endSeconds: 34,
+                confidence: "high",
+                adType: "dynamic_insertion",
+                sponsor: "Coca-Cola, Feeding America",
+                reason: "DAI 1; DAI 2",
+            },
+        ]);
+    });
+
+    it("trims preceding host sign-offs from post-roll dynamic_insertion intervals in Pass 2", async () => {
+        const postRollTrans: NormalizedTranscription = {
+            durationSeconds: 300,
+            text: "Goodbye everyone. Finish your essay a day early. Enjoy Coca-Cola!",
+            segments: [
+                { id: 0, start: 200, end: 230, text: "Goodbye everyone, bye-bye." },
+                { id: 1, start: 230, end: 255, text: "Finish your essay a day early." },
+                { id: 2, start: 255, end: 276, text: "Enjoy Coca-Cola!" },
+            ],
+        };
+        const mockClient = {
+            send: jest
+                .fn()
+                .mockResolvedValueOnce({
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 150, outputTokens: 30 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "p1-post",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 0,
+                                                    endSegmentId: 2,
+                                                    confidence: "high",
+                                                    adType: "dynamic_insertion",
+                                                    sponsor: "Coca-Cola",
+                                                    reason: "Post-roll DAI too wide",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                })
+                .mockResolvedValueOnce({
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 120, outputTokens: 30 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "p2-post",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 1,
+                                                    endSegmentId: 2,
+                                                    confidence: "high",
+                                                    adType: "dynamic_insertion",
+                                                    sponsor: "Coca-Cola",
+                                                    reason: "Trimmed host goodbye; Coca-Cola commercial only",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                }),
+        };
+
+        const result = await extractAdIntervals(postRollTrans, {
+            client: mockClient as any,
+        });
+        expect(mockClient.send).toHaveBeenCalledTimes(2);
+        expect(result.ad_intervals).toEqual([
+            {
+                startSeconds: 230,
+                endSeconds: 276,
+                confidence: "high",
+                adType: "dynamic_insertion",
+                sponsor: "Coca-Cola",
+                reason: "Trimmed host goodbye; Coca-Cola commercial only",
+            },
+        ]);
+    });
 });
