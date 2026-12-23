@@ -244,7 +244,7 @@ export async function safeFetchText(
             maxContentLength: maxBytes,
             maxRedirects: 0,
             headers: options.headers,
-            validateStatus: (status) => status >= 200 && status < 400,
+            validateStatus: (status: number) => status >= 200 && status < 400,
         } as any);
 
         if (response.status >= 300 && response.status < 400) {
