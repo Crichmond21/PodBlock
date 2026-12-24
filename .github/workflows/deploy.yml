@@ -75,6 +75,9 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           SES_SOURCE_ARN: ${{ secrets.SES_SOURCE_ARN }}
           SES_FROM_EMAIL: ${{ secrets.SES_FROM_EMAIL }}
+          SUPERUSER_EMAIL: ${{ vars.SUPERUSER_EMAIL }}
+          APP_URL: ${{ vars.APP_URL }}
+          CORS_ALLOWED_ORIGIN: ${{ vars.CORS_ALLOWED_ORIGIN }}
 
       - name: Deployment Summary
         if: success()
