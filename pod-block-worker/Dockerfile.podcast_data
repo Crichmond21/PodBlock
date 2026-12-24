@@ -1,23 +1,23 @@
-FROM public.ecr.aws/lambda/nodejs:20
+# syntax=docker/dockerfile:1
 
-# Copy package files
+FROM --platform=$BUILDPLATFORM public.ecr.aws/lambda/nodejs:20 AS ts-builder
+
+WORKDIR /var/task
+
 COPY package*.json ./
+RUN npm ci --ignore-scripts
 
-# Install locked Node dependencies (includes dev dependencies needed for TypeScript compilation)
-RUN npm ci
-
-# Copy source code
-COPY src/ ./src/
 COPY tsconfig.json ./
-
-# Compile TypeScript using the locked workspace version
+COPY src/ ./src/
 RUN npx --no-install tsc
 
-# Prune heavy worker-only binaries from the API image
-RUN rm -rf node_modules/nodejs-whisper node_modules/ffmpeg-static
+FROM public.ecr.aws/lambda/nodejs:20
 
-# Copy the compiled files to Lambda handler location
-RUN cp -r dist/* ${LAMBDA_TASK_ROOT}/
+COPY package*.json ./
+RUN npm ci --omit=dev --ignore-scripts && \
+    rm -rf node_modules/nodejs-whisper node_modules/ffmpeg-static
+
+COPY --from=ts-builder /var/task/dist/ ${LAMBDA_TASK_ROOT}/
 
 # Set the CMD to the Lambda handler for api_service
 CMD [ "entries/api.handler" ]
