@@ -3,16 +3,15 @@ FROM public.ecr.aws/lambda/nodejs:20
 # Copy package files
 COPY package*.json ./
 
-# Install Node dependencies (includes dev dependencies needed for TypeScript compilation)
-RUN npm install
+# Install locked Node dependencies (includes dev dependencies needed for TypeScript compilation)
+RUN npm ci
 
 # Copy source code
 COPY src/ ./src/
 COPY tsconfig.json ./
 
-# Compile TypeScript
-RUN npm install -g typescript && \
-    tsc
+# Compile TypeScript using the locked workspace version
+RUN npx --no-install tsc
 
 # Prune heavy worker-only binaries from the API image
 RUN rm -rf node_modules/nodejs-whisper node_modules/ffmpeg-static
