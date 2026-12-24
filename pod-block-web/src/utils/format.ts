@@ -60,6 +60,7 @@ export function formatRelativeDate(isoDate: string): string {
 
   const date = new Date(ms);
   const diffMs = Date.now() - ms;
+  if (diffMs < 0 && diffMs > -5 * 60_000) return "Just now";
   const diffHours = Math.floor(diffMs / 3_600_000);
   const diffDays = Math.floor(diffMs / 86_400_000);
 

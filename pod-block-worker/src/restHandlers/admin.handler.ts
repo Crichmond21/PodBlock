@@ -10,7 +10,7 @@ import {
 import { SendEmailCommand, SESv2Client } from "@aws-sdk/client-sesv2";
 import { randomBytes } from "crypto";
 import { z } from "zod";
-import { Episode } from "../types/episode";
+import { AdFlagSchema, Episode } from "../types/episode";
 import {
     SavedPodcastSchema,
     UserProfileSchema,
@@ -18,16 +18,17 @@ import {
 } from "../types/user";
 import { getUsersTableName } from "../utils/authMiddleware";
 import { DynamoDBHandler } from "../utils/dynamoDBHandler";
+import { getDailyProcessingLimit } from "../utils/rateLimiter";
 import {
     ApiRequestContext,
     apiCallHandler,
     jsonResponse,
 } from "../utils/restHandler";
-import { transactionStatus } from "../utils/transactionHandler";
 import {
-    getDailyProcessingLimit,
-    getDailyQuotaCountsForUsers,
-} from "../utils/userUsage";
+    IN_PROGRESS_STATUSES,
+    transactionStatus,
+} from "../utils/transactionHandler";
+import { getDailyQuotaCountsForUsers } from "../utils/userUsage";
 
 const cognitoClient = new CognitoIdentityProviderClient({});
 const sesClient = new SESv2Client({});
@@ -93,6 +94,15 @@ export interface InviteUserAdminDeps {
     appUrl?: string;
 }
 
+function escapeHtml(value: string): string {
+    return value
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+
 async function sendInviteEmail(
     ses: Pick<SESv2Client, "send">,
     fromEmail: string,
@@ -100,6 +110,8 @@ async function sendInviteEmail(
     appUrl: string
 ): Promise<{ sent: boolean; error?: string }> {
     const cleanAppUrl = appUrl.replace(/\/+$/, "");
+    const safeEmailHtml = escapeHtml(toEmail);
+    const safeAppUrlHtml = escapeHtml(cleanAppUrl);
     const subject = "You're invited to PodBlock";
     const textBody = [
         "You've been invited to PodBlock (ad-free podcasts).",
@@ -109,7 +121,7 @@ async function sendInviteEmail(
     ].join("\n");
     const htmlBody = [
         "<p>You've been invited to <strong>PodBlock</strong> (ad-free podcasts).</p>",
-        `<p><a href="${cleanAppUrl}">Open PodBlock</a> and sign in with <strong>${toEmail}</strong> to receive a one-time login code &mdash; no password required.</p>`,
+        `<p><a href="${safeAppUrlHtml}">Open PodBlock</a> and sign in with <strong>${safeEmailHtml}</strong> to receive a one-time login code &mdash; no password required.</p>`,
     ].join("");
 
     try {
@@ -227,6 +239,7 @@ export function createInviteUserAdminHandler(
                 const existingProfile = await db.read({ user_id: userSub });
                 const now = new Date().toISOString();
                 const profile = {
+                    ...existingProfile,
                     user_id: userSub,
                     email,
                     role: parsed.data.role,
@@ -369,6 +382,16 @@ export const RevokeUserAdminHandler: apiCallHandler = {
     },
 };
 
+const FlaggedEpisodeProjectionSchema = z.object({
+    episode_guid: z.string().min(1),
+    podcast_id: z.string().min(1),
+    podcast_title: z.string().optional(),
+    title: z.string(),
+    ad_extraction_model: z.string().optional(),
+    updated_at: z.string().optional(),
+    ad_flags: z.array(AdFlagSchema).optional(),
+});
+
 export function createListFlagsAdminHandler(
     db: Pick<DynamoDBHandler<typeof Episode>, "scanAll"> = episodeAdminDb
 ): apiCallHandler {
@@ -381,6 +404,9 @@ export function createListFlagsAdminHandler(
                 const flaggedEpisodes = await db.scanAll({
                     filterExpression: "attribute_exists(ad_flags) AND size(ad_flags) > :zero",
                     expressionAttributeValues: { ":zero": 0 },
+                    projectionExpression:
+                        "episode_guid, podcast_id, podcast_title, title, ad_extraction_model, updated_at, ad_flags",
+                    itemSchema: FlaggedEpisodeProjectionSchema,
                 });
 
                 const items = flaggedEpisodes
@@ -468,15 +494,19 @@ export function createResolveFlagAdminHandler(
 
 export const ResolveFlagAdminHandler: apiCallHandler = createResolveFlagAdminHandler();
 
-const IN_PROGRESS_STATUSES = new Set<transactionStatus>([
-    transactionStatus.Pending,
-    transactionStatus.Processing,
-    transactionStatus.Transcribing,
-    transactionStatus.Succeess,
-    transactionStatus.ExtractingAds,
-    transactionStatus.AdsExtracted,
-    transactionStatus.RemovingAds,
-]);
+const SavedPodcastUsageProjectionSchema = z.object({
+    user_id: z.string().min(1),
+});
+
+const EpisodeUsageProjectionSchema = z.object({
+    episode_guid: z.string().min(1),
+    extraction_status: Episode.shape.extraction_status,
+    ads_removed_seconds: z.number().nonnegative().optional(),
+    clean_audio_duration_seconds: z.number().nonnegative().optional(),
+    ad_extraction_usage: Episode.shape.ad_extraction_usage,
+    requested_by_user_id: z.string().min(1).optional(),
+    ad_flags: z.array(AdFlagSchema).optional(),
+});
 
 function pickLatestIsoTimestamp(
     ...candidates: Array<string | undefined | null>
@@ -531,8 +561,15 @@ export function createGetUsageAdminHandler(
                 const [userRows, subscriptionRows, episodeRows] =
                     await Promise.all([
                         users.scanAll(),
-                        podcasts.scanAll(),
-                        episodes.scanAll(),
+                        podcasts.scanAll({
+                            projectionExpression: "user_id",
+                            itemSchema: SavedPodcastUsageProjectionSchema,
+                        }),
+                        episodes.scanAll({
+                            projectionExpression:
+                                "episode_guid, extraction_status, ads_removed_seconds, clean_audio_duration_seconds, ad_extraction_usage, requested_by_user_id, ad_flags",
+                            itemSchema: EpisodeUsageProjectionSchema,
+                        }),
                     ]);
 
                 const quotaCounts = await getDailyQuotaCounts(

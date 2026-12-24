@@ -472,6 +472,6 @@ export async function resolveAdminFlag(
   return Array.isArray(res.remaining_flags) ? res.remaining_flags : [];
 }
 
-export function getAdminUsage(): Promise<AdminUsageResponse> {
-  return apiFetch<AdminUsageResponse>("/admin/usage");
+export function getAdminUsage(signal?: AbortSignal): Promise<AdminUsageResponse> {
+  return apiFetch<AdminUsageResponse>("/admin/usage", { signal });
 }

@@ -161,18 +161,20 @@ describe("authenticateAndAuthorize (invite-only & superuser bootstrap)", () => {
             updateFields,
         };
 
-        await authenticateAndAuthorize(
+        const res1 = await authenticateAndAuthorize(
             makeJwtEvent({ sub: "sub-1", email: "u1@example.com" }),
             mockUsersDb as any,
             { now }
         );
+        await res1.backgroundWork;
         expect(updateFields).not.toHaveBeenCalled();
 
-        await authenticateAndAuthorize(
+        const res2 = await authenticateAndAuthorize(
             makeJwtEvent({ sub: "sub-1", email: "u1@example.com" }),
             mockUsersDb as any,
             { now }
         );
+        await res2.backgroundWork;
         expect(updateFields).toHaveBeenCalledWith(
             { user_id: "sub-1" },
             { last_active_at: "2026-12-24T12:10:00.000Z" }

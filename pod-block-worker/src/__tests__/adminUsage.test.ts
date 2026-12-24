@@ -1,6 +1,9 @@
-import { createGetUsageAdminHandler } from "../restHandlers/admin.handler";
+import {
+    createGetUsageAdminHandler,
+    createInviteUserAdminHandler,
+} from "../restHandlers/admin.handler";
 import { createGetEpisodeAudioHandler } from "../restHandlers/episodes.handler";
-import { jsonResponse, RestHandler } from "../utils/restHandler";
+import { RestHandler } from "../utils/restHandler";
 import { transactionStatus } from "../utils/transactionHandler";
 import {
     getDailyQuotaCountsForUsers,
@@ -322,5 +325,70 @@ describe("GetUsageAdminHandler", () => {
         });
         expect(res.statusCode).toBe(200);
         expect(recordUsage).toHaveBeenCalledWith("u-1");
+    });
+
+    it("preserves existing usage counters when re-inviting an existing user", async () => {
+        const write = jest.fn().mockResolvedValue(undefined);
+        const handler = createInviteUserAdminHandler({
+            cognito: {
+                send: jest
+                    .fn()
+                    .mockRejectedValueOnce(
+                        Object.assign(new Error("exists"), {
+                            name: "UsernameExistsException",
+                        })
+                    )
+                    .mockResolvedValueOnce({
+                        Username: "u-existing",
+                        UserAttributes: [{ Name: "sub", Value: "u-existing" }],
+                    })
+                    .mockResolvedValueOnce({}),
+            } as any,
+            ses: { send: jest.fn().mockResolvedValue({}) } as any,
+            usersDb: {
+                read: jest.fn().mockResolvedValue({
+                    user_id: "u-existing",
+                    email: "friend@example.com",
+                    role: "user",
+                    status: "revoked",
+                    created_at: "2026-12-01T00:00:00.000Z",
+                    updated_at: "2026-12-05T00:00:00.000Z",
+                    last_active_at: "2026-12-20T10:00:00.000Z",
+                    episodes_processed_count: 7,
+                    last_processed_at: "2026-12-20T09:00:00.000Z",
+                    audio_plays_count: 14,
+                    last_played_at: "2026-12-20T10:00:00.000Z",
+                }),
+                write,
+            } as any,
+            userPoolId: "us-east-1_pool",
+            fromEmail: "",
+        });
+
+        const res = await handler.handle({
+            method: "POST",
+            path: "/admin/users",
+            pathParams: {},
+            auth: {
+                user_id: "admin-1",
+                email: "admin@example.com",
+                role: "admin",
+                status: "approved",
+            },
+            body: { email: "friend@example.com", role: "admin" },
+        });
+
+        expect(res.statusCode).toBe(201);
+        expect(write).toHaveBeenCalledWith(
+            expect.objectContaining({
+                user_id: "u-existing",
+                role: "admin",
+                status: "approved",
+                created_at: "2026-12-01T00:00:00.000Z",
+                last_active_at: "2026-12-20T10:00:00.000Z",
+                episodes_processed_count: 7,
+                audio_plays_count: 14,
+            })
+        );
     });
 });

@@ -14,7 +14,11 @@ import {
     jsonResponse,
     parseLimit,
 } from "../utils/restHandler";
-import { transactionStatus } from "../utils/transactionHandler";
+import {
+    IN_PROGRESS_STATUS_LIST,
+    IN_PROGRESS_STATUSES,
+    transactionStatus,
+} from "../utils/transactionHandler";
 import { assertSafeExternalUrl } from "../utils/urlValidator";
 
 const s3Client = new S3Client({});
@@ -23,18 +27,6 @@ const EPISODE_TABLE = process.env.EPISODE_TABLE_NAME || "PodBlock-Episode";
 const ASSETS_BUCKET =
     process.env.ASSETS_BUCKET_NAME || "pod-block-transcription-assets";
 const episodeDb = new DynamoDBHandler(Episode, EPISODE_TABLE);
-
-const IN_PROGRESS_STATUS_LIST = [
-    transactionStatus.Pending,
-    transactionStatus.Processing,
-    transactionStatus.Transcribing,
-    transactionStatus.Succeess,
-    transactionStatus.ExtractingAds,
-    transactionStatus.AdsExtracted,
-    transactionStatus.RemovingAds,
-] as const;
-
-const IN_PROGRESS_STATUSES = new Set<transactionStatus>(IN_PROGRESS_STATUS_LIST);
 
 export const STALE_IN_PROGRESS_MS = 30 * 60 * 1000;
 

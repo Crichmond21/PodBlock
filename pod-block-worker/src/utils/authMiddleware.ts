@@ -59,7 +59,11 @@ export async function authenticateAndAuthorize(
             Pick<DynamoDBHandler<typeof UserProfileSchema>, "updateFields">
         > = new DynamoDBHandler(UserProfileSchema, getUsersTableName()),
     options: { now?: Date } = {}
-): Promise<{ auth?: AuthContext; errorResponse?: ApiResponse }> {
+): Promise<{
+    auth?: AuthContext;
+    errorResponse?: ApiResponse;
+    backgroundWork?: Promise<void>;
+}> {
     const { sub, email, groups } = extractJwtClaims(event);
 
     if (!sub) {
@@ -94,14 +98,14 @@ export async function authenticateAndAuthorize(
             last_active_at: now,
         };
         await usersDb.write(profile);
-    } else if (
-        profile.status === "approved" &&
-        typeof usersDb.updateFields === "function"
-    ) {
-        await recordUserActivity(profile.user_id, profile.last_active_at, {
-            now: options.now,
-            usersDb: { updateFields: usersDb.updateFields.bind(usersDb) },
-        });
+        return {
+            auth: {
+                user_id: profile.user_id,
+                email: profile.email,
+                role: profile.role,
+                status: profile.status,
+            },
+        };
     }
 
     if (profile.status !== "approved") {
@@ -113,6 +117,15 @@ export async function authenticateAndAuthorize(
         };
     }
 
+    // Run throttled activity update concurrently with downstream handler work.
+    const backgroundWork =
+        typeof usersDb.updateFields === "function"
+            ? recordUserActivity(profile.user_id, profile.last_active_at, {
+                  now: options.now,
+                  usersDb: { updateFields: usersDb.updateFields.bind(usersDb) },
+              })
+            : undefined;
+
     return {
         auth: {
             user_id: profile.user_id,
@@ -120,5 +133,6 @@ export async function authenticateAndAuthorize(
             role: profile.role,
             status: profile.status,
         },
+        ...(backgroundWork ? { backgroundWork } : {}),
     };
 }

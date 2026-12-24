@@ -91,6 +91,7 @@ export function matchRoutePath(
 export type AuthResolver = () => Promise<{
     auth?: AuthContext;
     errorResponse?: ApiResponse;
+    backgroundWork?: Promise<void>;
 }>;
 
 export class RestHandler {
@@ -128,6 +129,7 @@ export class RestHandler {
         }
 
         let auth: AuthContext | undefined;
+        let backgroundWork: Promise<void> | undefined;
         if (matchedHandler.requireAuth !== false) {
             if (!resolveAuth) {
                 return jsonResponse(401, { message: "Unauthorized" });
@@ -137,6 +139,7 @@ export class RestHandler {
                 return authResult.errorResponse;
             }
             auth = authResult.auth;
+            backgroundWork = authResult.backgroundWork;
             if (!auth) {
                 return jsonResponse(401, { message: "Unauthorized" });
             }
@@ -145,13 +148,17 @@ export class RestHandler {
             }
         }
 
-        return matchedHandler.handle({
-            method: request.method,
-            path: request.path,
-            queryParams,
-            pathParams,
-            body: requestBody,
-            auth,
-        });
+        const [response] = await Promise.all([
+            matchedHandler.handle({
+                method: request.method,
+                path: request.path,
+                queryParams,
+                pathParams,
+                body: requestBody,
+                auth,
+            }),
+            backgroundWork,
+        ]);
+        return response;
     }
 }

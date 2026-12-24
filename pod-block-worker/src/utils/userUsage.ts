@@ -21,11 +21,6 @@ function getDdbClient(): DynamoDBClient {
     return defaultDdbClient;
 }
 
-export function getDailyProcessingLimit(): number {
-    const parsed = Number(process.env.MAX_NEW_JOBS_PER_USER_PER_DAY || "20");
-    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 20;
-}
-
 export function isUserActivityStale(
     lastActiveAt: string | undefined,
     nowMs: number = Date.now()
@@ -174,6 +169,16 @@ export async function getDailyQuotaCountsForUsers(
                 Object.keys(response.UnprocessedKeys).length > 0
                     ? response.UnprocessedKeys
                     : undefined;
+            if (requestItems && attempt < 2) {
+                const backoffMs = 50 * (attempt + 1) + Math.floor(Math.random() * 25);
+                await new Promise((resolve) => setTimeout(resolve, backoffMs));
+            }
+        }
+
+        if (requestItems && Object.keys(requestItems).length > 0) {
+            console.warn(
+                `UnprocessedKeys remained when fetching daily quota counts for ${tableName}`
+            );
         }
     }
 
