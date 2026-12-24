@@ -39,7 +39,7 @@ export default defineConfig({
   server: {
     proxy: {
       "/api": {
-        target: "https://lbrnoub711.execute-api.us-east-1.amazonaws.com",
+        target: process.env.VITE_API_PROXY_TARGET || "http://localhost:3000",
         changeOrigin: true,
         rewrite: (p) => p.replace(/^\/api/, ""),
       },

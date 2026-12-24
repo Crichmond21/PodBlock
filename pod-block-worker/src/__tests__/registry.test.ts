@@ -138,4 +138,40 @@ describe("registry RSS parser", () => {
         });
         expect(feed3.episodes[0].title).toBe("Cached Ep 1");
     });
+
+    it("rejects non-http(s) enclosure/image URLs, preserves XML entities, and bounds entity expansion", () => {
+        const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE rss [
+  <!ENTITY a "aaaaaaaaaa">
+  <!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">
+]>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>Car &amp; Driver &c;</title>
+    <itunes:image href="javascript:alert(1)" />
+    <item>
+      <title>Bad Scheme</title>
+      <guid>g-bad</guid>
+      <enclosure url="javascript:alert(1)" type="audio/mpeg" />
+    </item>
+    <item>
+      <title>File Scheme</title>
+      <guid>g-file</guid>
+      <enclosure url="file:///etc/passwd" type="audio/mpeg" />
+    </item>
+    <item>
+      <title>Good Episode</title>
+      <guid>g-good</guid>
+      <enclosure url="https://cdn.example.com/good.mp3" type="audio/mpeg" />
+    </item>
+  </channel>
+</rss>`;
+
+        const feed = parseRssFeedXml(xml, "https://example.com/feed.xml", 10);
+        expect(feed.image_url).toBeUndefined();
+        expect(feed.title).toContain("Car & Driver");
+        expect(feed.title.length).toBeLessThan(200);
+        expect(feed.episodes.map((e) => e.raw_guid)).toEqual(["g-good"]);
+    });
 });

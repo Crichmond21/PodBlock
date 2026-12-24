@@ -159,6 +159,16 @@ export function parseItunesDuration(raw: unknown): number | undefined {
     return undefined;
 }
 
+function isHttpOrHttpsUrl(rawUrl: string): boolean {
+    if (!rawUrl) return false;
+    try {
+        const parsed = new URL(rawUrl);
+        return parsed.protocol === "http:" || parsed.protocol === "https:";
+    } catch {
+        return false;
+    }
+}
+
 export function parseRssFeedXml(
     xml: string,
     rssUrl: string,
@@ -167,6 +177,13 @@ export function parseRssFeedXml(
     const parser = new XMLParser({
         ignoreAttributes: false,
         attributeNamePrefix: "@_",
+        processEntities: {
+            enabled: true,
+            maxEntityCount: 50,
+            maxTotalExpansions: 500,
+            maxExpandedLength: 50000,
+            maxEntitySize: 2000,
+        },
         isArray: (name) => name === "item",
     });
 
@@ -180,6 +197,10 @@ export function parseRssFeedXml(
         channel["itunes:image"]?.["@_href"] ??
         textValue(channel.image?.url) ??
         "";
+    const safeImageUrl =
+        typeof rawImage === "string" && isHttpOrHttpsUrl(rawImage.trim())
+            ? rawImage.trim()
+            : undefined;
 
     const items: any[] = Array.isArray(channel.item) ? channel.item : [];
     const episodes: ParsedFeedEpisode[] = [];
@@ -191,7 +212,7 @@ export function parseRssFeedXml(
             ? item.enclosure[0]
             : item.enclosure;
         const enclosureUrl = textValue(enclosureObj?.["@_url"]);
-        if (!enclosureUrl) continue;
+        if (!enclosureUrl || !isHttpOrHttpsUrl(enclosureUrl)) continue;
 
         const rawGuid = textValue(item.guid) || enclosureUrl;
         const title = textValue(item.title) || "Untitled Episode";
@@ -222,7 +243,7 @@ export function parseRssFeedXml(
         description: stripHtml(
             textValue(channel.description) || textValue(channel["itunes:summary"])
         ).slice(0, MAX_DESCRIPTION_CHARS),
-        image_url: rawImage || undefined,
+        image_url: safeImageUrl,
         rss_url: rssUrl,
         episodes,
     };

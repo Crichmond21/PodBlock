@@ -9,9 +9,7 @@ provider:
       allowedOrigins:
         - http://localhost:5173
         - http://localhost:3000
-        - https://dojz53ih2wr41.cloudfront.net
-        - https://podblock.carterrichmond.com
-        - ${env:CORS_ALLOWED_ORIGIN, 'https://podblock.carterrichmond.com'}
+        - ${env:CORS_ALLOWED_ORIGIN, 'http://localhost:4173'}
       allowedHeaders:
         - Authorization
         - Content-Type
@@ -46,9 +44,9 @@ functions:
       RATE_LIMITS_TABLE_NAME: PodBlock-RateLimits
       ASSETS_BUCKET_NAME: pod-block-transcription-assets
       COGNITO_USER_POOL_ID: !Ref PodBlockUserPool
-      SUPERUSER_EMAIL: ${env:SUPERUSER_EMAIL, 'cman5687@gmail.com'}
+      SUPERUSER_EMAIL: ${env:SUPERUSER_EMAIL, ''}
       SES_FROM_EMAIL: ${env:SES_FROM_EMAIL, ''}
-      APP_URL: 'https://podblock.carterrichmond.com'
+      APP_URL: ${env:APP_URL, 'http://localhost:5173'}
       MAX_NEW_JOBS_PER_USER_PER_DAY: ${env:MAX_NEW_JOBS_PER_USER_PER_DAY, '20'}
     events:
       - httpApi:
@@ -339,7 +337,7 @@ resources:
                 - Effect: Allow
                   Action:
                     - ses:SendEmail
-                  Resource: "*"
+                  Resource: "arn:aws:ses:${aws:region}:${aws:accountId}:identity/*"
 
     ConsumerServiceRole:
       Type: AWS::IAM::Role
@@ -490,6 +488,11 @@ resources:
       Type: AWS::S3::Bucket
       Properties:
         BucketName: pod-block-transcription-assets
+        PublicAccessBlockConfiguration:
+          BlockPublicAcls: true
+          BlockPublicPolicy: true
+          IgnorePublicAcls: true
+          RestrictPublicBuckets: true
         VersioningConfiguration:
           Status: Enabled
         LifecycleConfiguration:
@@ -518,7 +521,9 @@ resources:
                 - GET
                 - HEAD
               AllowedOrigins:
-                - '*'
+                - http://localhost:5173
+                - http://localhost:3000
+                - ${env:CORS_ALLOWED_ORIGIN, 'http://localhost:4173'}
               AllowedHeaders:
                 - Range
               ExposedHeaders:
