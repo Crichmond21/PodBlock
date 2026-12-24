@@ -9,51 +9,38 @@ on:
       - 'v*'
     paths:
       - 'pod-block-worker/**'
+      - '!pod-block-worker/README.md'
+      - '!pod-block-worker/src/__tests__/**'
       - '.github/workflows/build-and-push.yml'
       - '.github/workflows/deploy.yml'
   workflow_dispatch:
+    inputs:
+      skip_image_build:
+        description: 'Skip Docker image rebuild and deploy existing :latest images'
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-worker-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
-  actions: read
 
 env:
   AWS_REGION: us-east-1
 
 jobs:
+  build-images:
+    if: github.event_name != 'workflow_dispatch' || inputs.skip_image_build != true
+    uses: ./.github/workflows/build-and-push.yml
+    secrets: inherit
+
   deploy:
+    needs: [build-images]
+    if: always() && (needs.build-images.result == 'success' || needs.build-images.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
-      - name: Wait for image build on this commit
-        if: github.event_name != 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          RUN_ID=""
-          for i in $(seq 1 30); do
-            RUN_ID=$(gh run list \
-              --repo "${{ github.repository }}" \
-              --workflow build-and-push.yml \
-              --commit "${{ github.sha }}" \
-              --limit 1 \
-              --json databaseId \
-              --jq '.[0].databaseId // empty')
-            if [ -n "$RUN_ID" ]; then
-              break
-            fi
-            echo "Waiting for build-and-push.yml run on ${{ github.sha }} ($i/30)..."
-            sleep 5
-          done
-
-          if [ -z "$RUN_ID" ]; then
-            echo "Timed out waiting for build-and-push.yml run to start"
-            exit 1
-          fi
-
-          echo "Watching build-and-push.yml run $RUN_ID..."
-          gh run watch "$RUN_ID" --repo "${{ github.repository }}" --exit-status
-
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -61,6 +48,8 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: 'pod-block-worker/package-lock.json'
 
       - name: Install dependencies
         working-directory: ./pod-block-worker
@@ -75,6 +64,9 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           SES_SOURCE_ARN: ${{ secrets.SES_SOURCE_ARN }}
           SES_FROM_EMAIL: ${{ secrets.SES_FROM_EMAIL }}
+          SUPERUSER_EMAIL: ${{ vars.SUPERUSER_EMAIL }}
+          APP_URL: ${{ vars.APP_URL }}
+          CORS_ALLOWED_ORIGIN: ${{ vars.CORS_ALLOWED_ORIGIN }}
 
       - name: Deployment Summary
         if: success()
@@ -83,10 +75,10 @@ jobs:
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "✅ Successfully deployed Lambda functions" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Services deployed:**" >> $GITHUB_STEP_SUMMARY
-          echo "- pod-block-consumer" >> $GITHUB_STEP_SUMMARY
-          echo "- pod-block-producer" >> $GITHUB_STEP_SUMMARY
-          echo "- pod-block-podcast-data" >> $GITHUB_STEP_SUMMARY
+          echo "**Functions deployed:**" >> $GITHUB_STEP_SUMMARY
+          echo "- api_service (\`pod-block-podcast-data\`)" >> $GITHUB_STEP_SUMMARY
+          echo "- consumer (\`pod-block-consumer\`)" >> $GITHUB_STEP_SUMMARY
+          echo "- dlq_handler (\`pod-block-podcast-data\`)" >> $GITHUB_STEP_SUMMARY
 
       - name: Deployment Failed
         if: failure()

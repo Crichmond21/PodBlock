@@ -1,46 +1,53 @@
-FROM public.ecr.aws/lambda/nodejs:20
+# syntax=docker/dockerfile:1
 
-# Update dnf package manager
-RUN dnf update -y
+FROM --platform=$BUILDPLATFORM public.ecr.aws/lambda/nodejs:20 AS ts-builder
 
-# Install build-essential (make tools) required by nodejs-whisper
-RUN dnf install -y gcc gcc-c++ make cmake git
+WORKDIR /var/task
 
-# Install python3 (also required by nodejs-whisper)
-RUN dnf install -y python3
-
-# Clean up dnf cache to reduce image size
-RUN dnf clean all
-
-# Copy package files
 COPY package*.json ./
+RUN npm ci --ignore-scripts
 
-# Install locked Node dependencies (includes dev dependencies needed for TypeScript compilation)
-RUN npm ci
-
-# Copy source code
-COPY src/ ./src/
 COPY tsconfig.json ./
-
-# Compile TypeScript using the locked workspace version
+COPY src/ ./src/
 RUN npx --no-install tsc
 
-# Copy the compiled files to Lambda handler location
-RUN cp -r dist/* ${LAMBDA_TASK_ROOT}/
+FROM --platform=$BUILDPLATFORM public.ecr.aws/lambda/nodejs:20 AS prod-deps
 
-# Copy models and build whisper-cli (dumb we have to do this)
-COPY models/ggml-base.en.bin node_modules/nodejs-whisper/cpp/whisper.cpp/models
-WORKDIR /var/task/node_modules/nodejs-whisper/cpp/whisper.cpp
-# Build portable whisper-cli for the target architecture (disable -march=native/-mcpu=native
+ARG TARGETARCH
+WORKDIR /var/task
+
+COPY package*.json ./
+# Install production deps natively on BUILDPLATFORM while fetching the target-arch ffmpeg-static binary
+RUN ARCH="${TARGETARCH:-amd64}" && \
+    if [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then NPM_ARCH="arm64"; else NPM_ARCH="x64"; fi && \
+    npm_config_arch="${NPM_ARCH}" npm_config_platform="linux" npm ci --omit=dev && \
+    test -s node_modules/ffmpeg-static/ffmpeg
+
+FROM public.ecr.aws/lambda/nodejs:20 AS whisper-builder
+
+RUN dnf install -y gcc gcc-c++ make cmake && dnf clean all
+
+WORKDIR /build/whisper.cpp
+COPY --from=prod-deps /var/task/node_modules/nodejs-whisper/cpp/whisper.cpp/ ./
+
+# Build only whisper-cli statically for the target architecture (disable -march=native/-mcpu=native
 # so CI runner CPU flags or QEMU emulation don't emit unsupported instructions on AWS Lambda)
 ARG TARGETARCH
 RUN ARCH="${TARGETARCH:-$(uname -m)}" && \
     if [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then \
         cmake -B build \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DWHISPER_BUILD_TESTS=OFF \
+            -DWHISPER_BUILD_SERVER=OFF \
+            -DGGML_BUILD_NUMBER=0 \
             -DGGML_NATIVE=OFF \
             -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod; \
     else \
         cmake -B build \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DWHISPER_BUILD_TESTS=OFF \
+            -DWHISPER_BUILD_SERVER=OFF \
+            -DGGML_BUILD_NUMBER=0 \
             -DGGML_NATIVE=OFF \
             -DGGML_AVX512=OFF \
             -DGGML_AVX512_VBMI=OFF \
@@ -54,8 +61,18 @@ RUN ARCH="${TARGETARCH:-$(uname -m)}" && \
             -DGGML_AVX2=ON \
             -DGGML_FMA=ON \
             -DGGML_F16C=ON; \
-    fi
-RUN cmake --build build -j --config Release
+    fi && \
+    cmake --build build --target whisper-cli -j --config Release
+
+FROM public.ecr.aws/lambda/nodejs:20
+
+# libgomp is required at runtime by OpenMP-enabled whisper-cli
+RUN dnf install -y libgomp && dnf clean all
+
+COPY --from=prod-deps /var/task/node_modules ${LAMBDA_TASK_ROOT}/node_modules
+COPY --from=whisper-builder /build/whisper.cpp/build/bin/whisper-cli ${LAMBDA_TASK_ROOT}/node_modules/nodejs-whisper/cpp/whisper.cpp/build/bin/whisper-cli
+COPY models/ggml-base.en.bin ${LAMBDA_TASK_ROOT}/node_modules/nodejs-whisper/cpp/whisper.cpp/models/
+COPY --from=ts-builder /var/task/dist/ ${LAMBDA_TASK_ROOT}/
 
 WORKDIR /var/task
 
