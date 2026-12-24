@@ -39,6 +39,7 @@ RUN ARCH="${TARGETARCH:-$(uname -m)}" && \
             -DBUILD_SHARED_LIBS=OFF \
             -DWHISPER_BUILD_TESTS=OFF \
             -DWHISPER_BUILD_SERVER=OFF \
+            -DGGML_BUILD_NUMBER=0 \
             -DGGML_NATIVE=OFF \
             -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod; \
     else \
@@ -46,6 +47,7 @@ RUN ARCH="${TARGETARCH:-$(uname -m)}" && \
             -DBUILD_SHARED_LIBS=OFF \
             -DWHISPER_BUILD_TESTS=OFF \
             -DWHISPER_BUILD_SERVER=OFF \
+            -DGGML_BUILD_NUMBER=0 \
             -DGGML_NATIVE=OFF \
             -DGGML_AVX512=OFF \
             -DGGML_AVX512_VBMI=OFF \
