@@ -1,6 +1,7 @@
 import {
   AdFlag,
   AdFlagIssueType,
+  AdminUsageResponse,
   AdminUser,
   AudioVariant,
   EpisodeAudioResponse,
@@ -469,4 +470,8 @@ export async function resolveAdminFlag(
     { method: "DELETE" }
   );
   return Array.isArray(res.remaining_flags) ? res.remaining_flags : [];
+}
+
+export function getAdminUsage(): Promise<AdminUsageResponse> {
+  return apiFetch<AdminUsageResponse>("/admin/usage");
 }

@@ -1,0 +1,326 @@
+import { createGetUsageAdminHandler } from "../restHandlers/admin.handler";
+import { createGetEpisodeAudioHandler } from "../restHandlers/episodes.handler";
+import { jsonResponse, RestHandler } from "../utils/restHandler";
+import { transactionStatus } from "../utils/transactionHandler";
+import {
+    getDailyQuotaCountsForUsers,
+    incrementUserUsageCounter,
+} from "../utils/userUsage";
+
+describe("userUsage helpers", () => {
+    it("atomically increments process and play counters and ignores conditional miss", async () => {
+        const send = jest
+            .fn()
+            .mockResolvedValueOnce({})
+            .mockRejectedValueOnce(
+                Object.assign(new Error("Missing"), {
+                    name: "ConditionalCheckFailedException",
+                })
+            );
+
+        await incrementUserUsageCounter("u1", "process", {
+            now: new Date("2026-12-24T10:00:00.000Z"),
+            tableName: "PodBlock-Users",
+            client: { send },
+        });
+        expect(send).toHaveBeenCalledTimes(1);
+        const cmdInput = send.mock.calls[0][0].input;
+        expect(cmdInput.ExpressionAttributeNames["#cnt"]).toBe(
+            "episodes_processed_count"
+        );
+        expect(cmdInput.ExpressionAttributeNames["#ts"]).toBe(
+            "last_processed_at"
+        );
+
+        await expect(
+            incrementUserUsageCounter("u-missing", "play", {
+                now: new Date("2026-12-24T10:00:00.000Z"),
+                tableName: "PodBlock-Users",
+                client: { send },
+            })
+        ).resolves.toBeUndefined();
+    });
+
+    it("reads daily quota counts with BatchGetItem and handles unprocessed keys", async () => {
+        const send = jest
+            .fn()
+            .mockResolvedValueOnce({
+                Responses: {
+                    "PodBlock-RateLimits": [
+                        {
+                            limit_key: { S: "u1#2026-12-24" },
+                            request_count: { N: "4" },
+                        },
+                    ],
+                },
+                UnprocessedKeys: {
+                    "PodBlock-RateLimits": {
+                        Keys: [{ limit_key: { S: "u2#2026-12-24" } }],
+                    },
+                },
+            })
+            .mockResolvedValueOnce({
+                Responses: {
+                    "PodBlock-RateLimits": [
+                        {
+                            limit_key: { S: "u2#2026-12-24" },
+                            request_count: { N: "12" },
+                        },
+                    ],
+                },
+            });
+
+        const counts = await getDailyQuotaCountsForUsers(["u1", "u2"], {
+            now: new Date("2026-12-24T15:00:00.000Z"),
+            tableName: "PodBlock-RateLimits",
+            client: { send },
+        });
+
+        expect(counts.get("u1")).toBe(4);
+        expect(counts.get("u2")).toBe(12);
+        expect(send).toHaveBeenCalledTimes(2);
+    });
+});
+
+describe("GetUsageAdminHandler", () => {
+    it("aggregates summary and per-user usage metrics accurately", async () => {
+        const now = new Date("2026-12-24T15:00:00.000Z");
+
+        const handler = createGetUsageAdminHandler({
+            usersDb: {
+                scanAll: jest.fn().mockResolvedValue([
+                    {
+                        user_id: "u-admin",
+                        email: "admin@example.com",
+                        role: "admin",
+                        status: "approved",
+                        created_at: "2026-12-01T00:00:00.000Z",
+                        updated_at: "2026-12-01T00:00:00.000Z",
+                        last_active_at: "2026-12-24T14:30:00.000Z",
+                        episodes_processed_count: 5,
+                        last_processed_at: "2026-12-24T12:00:00.000Z",
+                        audio_plays_count: 9,
+                        last_played_at: "2026-12-24T14:30:00.000Z",
+                    },
+                    {
+                        user_id: "u-friend",
+                        email: "friend@example.com",
+                        role: "user",
+                        status: "approved",
+                        created_at: "2026-12-10T00:00:00.000Z",
+                        updated_at: "2026-12-10T00:00:00.000Z",
+                        last_active_at: "2026-12-20T09:00:00.000Z",
+                        audio_plays_count: 2,
+                    },
+                    {
+                        user_id: "u-revoked",
+                        email: "revoked@example.com",
+                        role: "user",
+                        status: "revoked",
+                        created_at: "2026-12-05T00:00:00.000Z",
+                        updated_at: "2026-12-12T00:00:00.000Z",
+                    },
+                ]),
+            },
+            userPodcastsDb: {
+                scanAll: jest.fn().mockResolvedValue([
+                    {
+                        user_id: "u-admin",
+                        podcast_id: "p1",
+                        title: "Show 1",
+                        image_url: "https://example.com/1.png",
+                        rss_url: "https://example.com/1.xml",
+                        source: "rss",
+                        saved_at: "2026-12-01T00:00:00.000Z",
+                    },
+                    {
+                        user_id: "u-admin",
+                        podcast_id: "p2",
+                        title: "Show 2",
+                        image_url: "https://example.com/2.png",
+                        rss_url: "https://example.com/2.xml",
+                        source: "rss",
+                        saved_at: "2026-12-02T00:00:00.000Z",
+                    },
+                    {
+                        user_id: "u-friend",
+                        podcast_id: "p1",
+                        title: "Show 1",
+                        image_url: "https://example.com/1.png",
+                        rss_url: "https://example.com/1.xml",
+                        source: "rss",
+                        saved_at: "2026-12-11T00:00:00.000Z",
+                    },
+                ]),
+            },
+            episodeDb: {
+                scanAll: jest.fn().mockResolvedValue([
+                    {
+                        episode_guid: "e1",
+                        podcast_id: "p1",
+                        title: "Ep 1",
+                        description: "",
+                        date_published: "2026-12-20T00:00:00.000Z",
+                        mp3_rss_link: "https://example.com/e1.mp3",
+                        extraction_status: transactionStatus.Completed,
+                        requested_by_user_id: "u-admin",
+                        clean_audio_duration_seconds: 1800,
+                        ads_removed_seconds: 120,
+                        ad_extraction_usage: {
+                            inputTokens: 1000,
+                            outputTokens: 200,
+                        },
+                        ad_flags: [
+                            {
+                                flag_id: "f1",
+                                user_id: "u-friend",
+                                issue_type: "missed_ad",
+                                note: "",
+                                created_at: "2026-12-21T00:00:00.000Z",
+                            },
+                        ],
+                    },
+                    {
+                        episode_guid: "e2",
+                        podcast_id: "p1",
+                        title: "Ep 2",
+                        description: "",
+                        date_published: "2026-12-24T00:00:00.000Z",
+                        mp3_rss_link: "https://example.com/e2.mp3",
+                        extraction_status: transactionStatus.Transcribing,
+                        requested_by_user_id: "u-friend",
+                    },
+                    {
+                        episode_guid: "e3",
+                        podcast_id: "p2",
+                        title: "Ep 3",
+                        description: "",
+                        date_published: "2026-12-23T00:00:00.000Z",
+                        mp3_rss_link: "https://example.com/e3.mp3",
+                        extraction_status: transactionStatus.Error,
+                    },
+                ]),
+            },
+            getDailyQuotaCounts: jest
+                .fn()
+                .mockResolvedValue(new Map([["u-admin", 3], ["u-friend", 1]])),
+            dailyLimit: 20,
+            now: () => now,
+        });
+
+        const rest = new RestHandler();
+        rest.register(handler);
+
+        // Non-admin rejected
+        const forbidden = await rest.handle(
+            { method: "GET", path: "/admin/usage" },
+            undefined,
+            undefined,
+            async () => ({
+                auth: {
+                    user_id: "u-friend",
+                    email: "friend@example.com",
+                    role: "user",
+                    status: "approved",
+                },
+            })
+        );
+        expect(forbidden.statusCode).toBe(403);
+
+        // Admin allowed
+        const res = await rest.handle(
+            { method: "GET", path: "/admin/usage" },
+            undefined,
+            undefined,
+            async () => ({
+                auth: {
+                    user_id: "u-admin",
+                    email: "admin@example.com",
+                    role: "admin",
+                    status: "approved",
+                },
+            })
+        );
+        expect(res.statusCode).toBe(200);
+        const body = JSON.parse(res.body!);
+
+        expect(body.summary).toEqual({
+            total_users: 3,
+            approved_users: 2,
+            revoked_users: 1,
+            active_last_24h: 1,
+            active_last_7d: 2,
+            jobs_today: 4,
+            total_episodes_processed: 3,
+            total_episodes_completed: 1,
+            total_episodes_in_progress: 1,
+            total_episodes_failed: 1,
+            total_ads_removed_seconds: 120,
+            total_clean_audio_seconds: 1800,
+            total_subscriptions: 3,
+            total_open_flags: 1,
+            total_llm_input_tokens: 1000,
+            total_llm_output_tokens: 200,
+        });
+
+        expect(body.users.map((u: any) => u.user_id)).toEqual([
+            "u-admin",
+            "u-friend",
+            "u-revoked",
+        ]);
+        expect(body.users[0]).toMatchObject({
+            user_id: "u-admin",
+            jobs_today: 3,
+            daily_job_limit: 20,
+            episodes_processed_count: 5,
+            audio_plays_count: 9,
+            subscription_count: 2,
+            flags_submitted_count: 0,
+        });
+        expect(body.users[1]).toMatchObject({
+            user_id: "u-friend",
+            jobs_today: 1,
+            episodes_processed_count: 1, // derived from requested_by_user_id fallback
+            audio_plays_count: 2,
+            subscription_count: 1,
+            flags_submitted_count: 1,
+        });
+    });
+
+    it("records audio play usage when authenticated user fetches clean audio", async () => {
+        const recordUsage = jest.fn().mockResolvedValue(undefined);
+        const handler = createGetEpisodeAudioHandler({
+            episodeDb: {
+                read: jest.fn().mockResolvedValue({
+                    episode_guid: "ep-1",
+                    podcast_id: "p1",
+                    title: "Ep 1",
+                    description: "",
+                    date_published: "2026-12-24T00:00:00.000Z",
+                    mp3_rss_link: "https://example.com/ep1.mp3",
+                    extraction_status: transactionStatus.Completed,
+                    clean_audio_s3_path: "p1/ep-1/clean_audio.mp3",
+                    clean_audio_duration_seconds: 600,
+                    ads_removed_seconds: 30,
+                }),
+            },
+            signUrl: jest.fn().mockResolvedValue("https://s3.example.com/clean.mp3") as any,
+            recordUsage,
+        });
+
+        const res = await handler.handle({
+            method: "GET",
+            path: "/episodes/ep-1/audio",
+            pathParams: { episodeId: "ep-1" },
+            queryParams: { variant: "clean" },
+            auth: {
+                user_id: "u-1",
+                email: "u1@example.com",
+                role: "user",
+                status: "approved",
+            },
+        });
+        expect(res.statusCode).toBe(200);
+        expect(recordUsage).toHaveBeenCalledWith("u-1");
+    });
+});

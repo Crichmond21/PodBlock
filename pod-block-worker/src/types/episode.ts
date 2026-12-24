@@ -98,6 +98,7 @@ export const Episode = z.object({
     // "Foreign Keys"
     podcast_id: z.string().min(1),
     podcast_title: z.string().optional(),
+    requested_by_user_id: z.string().min(1).optional(),
     path_to_s3: z.string().optional(),
     created_at: z.string().datetime().optional(),
     updated_at: z.string().datetime().optional(),

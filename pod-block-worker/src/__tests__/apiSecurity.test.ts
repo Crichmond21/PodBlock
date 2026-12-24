@@ -133,6 +133,52 @@ describe("authenticateAndAuthorize (invite-only & superuser bootstrap)", () => {
         expect(mockUsersDb.write).toHaveBeenCalledTimes(1);
     });
 
+    it("updates last_active_at only when throttle window has elapsed", async () => {
+        const now = new Date("2026-12-24T12:10:00.000Z");
+        const updateFields = jest.fn().mockResolvedValue(undefined);
+        const mockUsersDb = {
+            read: jest
+                .fn()
+                .mockResolvedValueOnce({
+                    user_id: "sub-1",
+                    email: "u1@example.com",
+                    role: "user",
+                    status: "approved",
+                    created_at: "2026-12-20T00:00:00.000Z",
+                    updated_at: "2026-12-20T00:00:00.000Z",
+                    last_active_at: "2026-12-24T12:08:00.000Z",
+                })
+                .mockResolvedValueOnce({
+                    user_id: "sub-1",
+                    email: "u1@example.com",
+                    role: "user",
+                    status: "approved",
+                    created_at: "2026-12-20T00:00:00.000Z",
+                    updated_at: "2026-12-20T00:00:00.000Z",
+                    last_active_at: "2026-12-24T12:00:00.000Z",
+                }),
+            write: jest.fn(),
+            updateFields,
+        };
+
+        await authenticateAndAuthorize(
+            makeJwtEvent({ sub: "sub-1", email: "u1@example.com" }),
+            mockUsersDb as any,
+            { now }
+        );
+        expect(updateFields).not.toHaveBeenCalled();
+
+        await authenticateAndAuthorize(
+            makeJwtEvent({ sub: "sub-1", email: "u1@example.com" }),
+            mockUsersDb as any,
+            { now }
+        );
+        expect(updateFields).toHaveBeenCalledWith(
+            { user_id: "sub-1" },
+            { last_active_at: "2026-12-24T12:10:00.000Z" }
+        );
+    });
+
     it("blocks revoked users immediately", async () => {
         const mockUsersDb = {
             read: jest.fn().mockResolvedValue({

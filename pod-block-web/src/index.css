@@ -1141,3 +1141,119 @@ select:focus {
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+
+/* Admin user usage dashboard */
+.usage-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 440px) {
+  .usage-kpi-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.usage-kpi-card {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background-color: var(--surface-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.usage-kpi-label {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.usage-kpi-value {
+  font-size: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+}
+
+.usage-controls {
+  display: grid;
+  grid-template-columns: 1fr 190px;
+  gap: 8px;
+}
+
+@media (max-width: 520px) {
+  .usage-controls {
+    grid-template-columns: 1fr;
+  }
+}
+
+.usage-user-card {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background-color: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.usage-quota-summary {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.usage-quota-bar {
+  width: 96px;
+  height: 5px;
+  border-radius: 999px;
+  background-color: var(--surface-muted);
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+.usage-quota-fill {
+  height: 100%;
+  background-color: var(--ready-text);
+  transition: width 150ms ease;
+}
+
+.usage-quota-fill-warn {
+  background-color: var(--proc-text);
+}
+
+.usage-quota-fill-danger {
+  background-color: var(--err-text);
+}
+
+.usage-stats-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+@media (max-width: 440px) {
+  .usage-stats-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.usage-stat-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-stat-item strong {
+  font-size: 14px;
+  font-weight: 600;
+}

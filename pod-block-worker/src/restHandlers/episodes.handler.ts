@@ -7,6 +7,7 @@ import { AdFlag, AdFlagIssueTypeSchema, AdInterval, Episode } from "../types/epi
 import { DynamoDBHandler } from "../utils/dynamoDBHandler";
 import { computeDeterministicEpisodeId } from "../utils/episodeId";
 import { consumeDailyProcessingQuota } from "../utils/rateLimiter";
+import { incrementUserUsageCounter } from "../utils/userUsage";
 import {
     ApiRequestContext,
     apiCallHandler,
@@ -237,11 +238,15 @@ export function createProcessEpisodeHandler(deps: {
     checkQuota?: typeof consumeDailyProcessingQuota;
     validateUrl?: typeof assertSafeExternalUrl;
     sendSqs?: (episode: z.infer<typeof Episode>, queueUrl: string) => Promise<void>;
+    recordUsage?: (userId: string) => Promise<void>;
     nowMs?: () => number;
 } = {}): apiCallHandler {
     const db = deps.episodeDb ?? episodeDb;
     const checkQuota = deps.checkQuota ?? consumeDailyProcessingQuota;
     const validateUrl = deps.validateUrl ?? assertSafeExternalUrl;
+    const recordUsage =
+        deps.recordUsage ??
+        ((userId: string) => incrementUserUsageCounter(userId, "process"));
     const nowMsFn = deps.nowMs ?? Date.now;
     const sendSqs =
         deps.sendSqs ??
@@ -320,6 +325,9 @@ export function createProcessEpisodeHandler(deps: {
                     raw_guid: data.raw_guid,
                     podcast_id: data.podcast_id,
                     ...(data.podcast_title ? { podcast_title: data.podcast_title } : {}),
+                    ...(ctx.auth?.user_id
+                        ? { requested_by_user_id: ctx.auth.user_id }
+                        : {}),
                     title: data.title,
                     description: data.description,
                     date_published: data.date_published,
@@ -375,6 +383,10 @@ export function createProcessEpisodeHandler(deps: {
 
                 await sendSqs(newEpisode, queueUrl);
 
+                if (ctx.auth?.user_id) {
+                    await recordUsage(ctx.auth.user_id);
+                }
+
                 return jsonResponse(202, toEpisodeSummary(newEpisode));
             } catch (error) {
                 console.error("Error queuing episode for processing:", error);
@@ -390,10 +402,14 @@ export function createGetEpisodeAudioHandler(deps: {
     episodeDb?: Pick<DynamoDBHandler<typeof Episode>, "read">;
     s3Client?: Pick<S3Client, "send">;
     signUrl?: typeof getSignedUrl;
+    recordUsage?: (userId: string) => Promise<void>;
 } = {}): apiCallHandler {
     const db = deps.episodeDb ?? episodeDb;
     const s3 = deps.s3Client ?? s3Client;
     const signUrl = deps.signUrl ?? getSignedUrl;
+    const recordUsage =
+        deps.recordUsage ??
+        ((userId: string) => incrementUserUsageCounter(userId, "play"));
 
     return {
         path: "/episodes/{episodeId}/audio",
@@ -437,6 +453,9 @@ export function createGetEpisodeAudioHandler(deps: {
                                 }),
                                 { expiresIn }
                             );
+                            if (ctx.auth?.user_id) {
+                                await recordUsage(ctx.auth.user_id);
+                            }
                             return jsonResponse(200, {
                                 url,
                                 expires_in: expiresIn,
@@ -457,6 +476,10 @@ export function createGetEpisodeAudioHandler(deps: {
                                 );
                             }
                         }
+                    }
+
+                    if (ctx.auth?.user_id) {
+                        await recordUsage(ctx.auth.user_id);
                     }
 
                     return jsonResponse(200, {
@@ -486,6 +509,10 @@ export function createGetEpisodeAudioHandler(deps: {
                     }),
                     { expiresIn }
                 );
+
+                if (ctx.auth?.user_id) {
+                    await recordUsage(ctx.auth.user_id);
+                }
 
                 return jsonResponse(200, {
                     url,

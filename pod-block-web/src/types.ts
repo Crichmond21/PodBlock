@@ -176,6 +176,49 @@ export interface EpisodeAudioResponse {
   variant?: AudioVariant;
 }
 
+export interface AdminUsageSummary {
+  total_users: number;
+  approved_users: number;
+  revoked_users: number;
+  active_last_24h: number;
+  active_last_7d: number;
+  jobs_today: number;
+  total_episodes_processed: number;
+  total_episodes_completed: number;
+  total_episodes_in_progress: number;
+  total_episodes_failed: number;
+  total_ads_removed_seconds: number;
+  total_clean_audio_seconds: number;
+  total_subscriptions: number;
+  total_open_flags: number;
+  total_llm_input_tokens: number;
+  total_llm_output_tokens: number;
+}
+
+export interface AdminUserUsage {
+  user_id: string;
+  email: string;
+  role: UserRole;
+  status: UserStatus;
+  created_at: string;
+  last_active_at: string | null;
+  last_processed_at: string | null;
+  last_played_at: string | null;
+  jobs_today: number;
+  daily_job_limit: number;
+  episodes_processed_count: number;
+  audio_plays_count: number;
+  subscription_count: number;
+  flags_submitted_count: number;
+}
+
+export interface AdminUsageResponse {
+  generated_at: string;
+  daily_job_limit: number;
+  summary: AdminUsageSummary;
+  users: AdminUserUsage[];
+}
+
 export interface PlayerTrack {
   episode_id: string;
   podcast_id: string;
