@@ -31,7 +31,7 @@ import { jsonResponse, RestHandler } from "../utils/restHandler";
 
 let apiRestHandler: RestHandler;
 
-function getRestHandler(): RestHandler {
+export function getRestHandler(): RestHandler {
     if (!apiRestHandler) {
         apiRestHandler = new RestHandler();
 

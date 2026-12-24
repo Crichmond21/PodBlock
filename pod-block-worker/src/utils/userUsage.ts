@@ -1,5 +1,7 @@
 import {
     BatchGetItemCommand,
+    BatchGetItemCommandInput,
+    BatchGetItemCommandOutput,
     DynamoDBClient,
     UpdateItemCommand,
 } from "@aws-sdk/client-dynamodb";
@@ -138,7 +140,7 @@ export async function getDailyQuotaCountsForUsers(
 
     for (let i = 0; i < uniqueIds.length; i += 100) {
         const batchIds = uniqueIds.slice(i, i + 100);
-        let requestItems: Record<string, any> | undefined = {
+        let requestItems: BatchGetItemCommandInput["RequestItems"] | undefined = {
             [tableName]: {
                 Keys: batchIds.map((uid) =>
                     marshall({ limit_key: `${uid}${suffix}` })
@@ -147,7 +149,7 @@ export async function getDailyQuotaCountsForUsers(
         };
 
         for (let attempt = 0; attempt < 3 && requestItems && Object.keys(requestItems).length > 0; attempt++) {
-            const response = await client.send(
+            const response: BatchGetItemCommandOutput = await client.send(
                 new BatchGetItemCommand({ RequestItems: requestItems })
             );
             const rows = response.Responses?.[tableName] ?? [];
