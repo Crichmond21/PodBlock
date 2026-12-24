@@ -15,6 +15,20 @@ export enum transactionStatus {
     Cancelled = "Cancelled",
 }
 
+export const IN_PROGRESS_STATUS_LIST = [
+    transactionStatus.Pending,
+    transactionStatus.Processing,
+    transactionStatus.Transcribing,
+    transactionStatus.Succeess,
+    transactionStatus.ExtractingAds,
+    transactionStatus.AdsExtracted,
+    transactionStatus.RemovingAds,
+] as const;
+
+export const IN_PROGRESS_STATUSES = new Set<transactionStatus>(
+    IN_PROGRESS_STATUS_LIST
+);
+
 type transactionDetails = {
     eventType: string;
     eventSchema: z.ZodObject;

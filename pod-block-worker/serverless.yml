@@ -141,6 +141,11 @@ functions:
           path: /admin/episodes/{episodeId}/flags/{flagId}
           authorizer:
             name: cognitoJwt
+      - httpApi:
+          method: get
+          path: /admin/usage
+          authorizer:
+            name: cognitoJwt
 
   consumer:
     image: ${aws:accountId}.dkr.ecr.${aws:region}.amazonaws.com/pod-block-consumer:latest
@@ -282,6 +287,7 @@ resources:
                     - dynamodb:PutItem
                     - dynamodb:DeleteItem
                     - dynamodb:Query
+                    - dynamodb:Scan
                   Resource:
                     - !GetAtt PodBlockUserPodcasts.Arn
                 - Effect: Allow
@@ -305,6 +311,8 @@ resources:
                     - !GetAtt Podcast.Arn
                 - Effect: Allow
                   Action:
+                    - dynamodb:GetItem
+                    - dynamodb:BatchGetItem
                     - dynamodb:UpdateItem
                   Resource:
                     - !GetAtt PodBlockRateLimits.Arn

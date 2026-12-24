@@ -10,19 +10,33 @@ import {
 import { SendEmailCommand, SESv2Client } from "@aws-sdk/client-sesv2";
 import { randomBytes } from "crypto";
 import { z } from "zod";
-import { Episode } from "../types/episode";
-import { UserProfileSchema, UserRoleSchema } from "../types/user";
+import { AdFlagSchema, Episode } from "../types/episode";
+import {
+    SavedPodcastSchema,
+    UserProfileSchema,
+    UserRoleSchema,
+} from "../types/user";
 import { getUsersTableName } from "../utils/authMiddleware";
 import { DynamoDBHandler } from "../utils/dynamoDBHandler";
+import { getDailyProcessingLimit } from "../utils/rateLimiter";
 import {
     ApiRequestContext,
     apiCallHandler,
     jsonResponse,
 } from "../utils/restHandler";
+import {
+    IN_PROGRESS_STATUSES,
+    transactionStatus,
+} from "../utils/transactionHandler";
+import { getDailyQuotaCountsForUsers } from "../utils/userUsage";
 
 const cognitoClient = new CognitoIdentityProviderClient({});
 const sesClient = new SESv2Client({});
 const usersDb = new DynamoDBHandler(UserProfileSchema, getUsersTableName());
+const userPodcastsAdminDb = new DynamoDBHandler(
+    SavedPodcastSchema,
+    process.env.USER_PODCASTS_TABLE_NAME || "PodBlock-UserPodcasts"
+);
 const episodeAdminDb = new DynamoDBHandler(
     Episode,
     process.env.EPISODE_TABLE_NAME || "PodBlock-Episode"
@@ -80,6 +94,15 @@ export interface InviteUserAdminDeps {
     appUrl?: string;
 }
 
+function escapeHtml(value: string): string {
+    return value
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+
 async function sendInviteEmail(
     ses: Pick<SESv2Client, "send">,
     fromEmail: string,
@@ -87,6 +110,8 @@ async function sendInviteEmail(
     appUrl: string
 ): Promise<{ sent: boolean; error?: string }> {
     const cleanAppUrl = appUrl.replace(/\/+$/, "");
+    const safeEmailHtml = escapeHtml(toEmail);
+    const safeAppUrlHtml = escapeHtml(cleanAppUrl);
     const subject = "You're invited to PodBlock";
     const textBody = [
         "You've been invited to PodBlock (ad-free podcasts).",
@@ -96,7 +121,7 @@ async function sendInviteEmail(
     ].join("\n");
     const htmlBody = [
         "<p>You've been invited to <strong>PodBlock</strong> (ad-free podcasts).</p>",
-        `<p><a href="${cleanAppUrl}">Open PodBlock</a> and sign in with <strong>${toEmail}</strong> to receive a one-time login code &mdash; no password required.</p>`,
+        `<p><a href="${safeAppUrlHtml}">Open PodBlock</a> and sign in with <strong>${safeEmailHtml}</strong> to receive a one-time login code &mdash; no password required.</p>`,
     ].join("");
 
     try {
@@ -214,6 +239,7 @@ export function createInviteUserAdminHandler(
                 const existingProfile = await db.read({ user_id: userSub });
                 const now = new Date().toISOString();
                 const profile = {
+                    ...existingProfile,
                     user_id: userSub,
                     email,
                     role: parsed.data.role,
@@ -356,6 +382,16 @@ export const RevokeUserAdminHandler: apiCallHandler = {
     },
 };
 
+const FlaggedEpisodeProjectionSchema = z.object({
+    episode_guid: z.string().min(1),
+    podcast_id: z.string().min(1),
+    podcast_title: z.string().optional(),
+    title: z.string(),
+    ad_extraction_model: z.string().optional(),
+    updated_at: z.string().optional(),
+    ad_flags: z.array(AdFlagSchema).optional(),
+});
+
 export function createListFlagsAdminHandler(
     db: Pick<DynamoDBHandler<typeof Episode>, "scanAll"> = episodeAdminDb
 ): apiCallHandler {
@@ -368,6 +404,9 @@ export function createListFlagsAdminHandler(
                 const flaggedEpisodes = await db.scanAll({
                     filterExpression: "attribute_exists(ad_flags) AND size(ad_flags) > :zero",
                     expressionAttributeValues: { ":zero": 0 },
+                    projectionExpression:
+                        "episode_guid, podcast_id, podcast_title, title, ad_extraction_model, updated_at, ad_flags",
+                    itemSchema: FlaggedEpisodeProjectionSchema,
                 });
 
                 const items = flaggedEpisodes
@@ -454,3 +493,249 @@ export function createResolveFlagAdminHandler(
 }
 
 export const ResolveFlagAdminHandler: apiCallHandler = createResolveFlagAdminHandler();
+
+const SavedPodcastUsageProjectionSchema = z.object({
+    user_id: z.string().min(1),
+});
+
+const EpisodeUsageProjectionSchema = z.object({
+    episode_guid: z.string().min(1),
+    extraction_status: Episode.shape.extraction_status,
+    ads_removed_seconds: z.number().nonnegative().optional(),
+    clean_audio_duration_seconds: z.number().nonnegative().optional(),
+    ad_extraction_usage: Episode.shape.ad_extraction_usage,
+    requested_by_user_id: z.string().min(1).optional(),
+    ad_flags: z.array(AdFlagSchema).optional(),
+});
+
+function pickLatestIsoTimestamp(
+    ...candidates: Array<string | undefined | null>
+): string | null {
+    let bestIso: string | null = null;
+    let bestMs = -Infinity;
+    for (const candidate of candidates) {
+        if (!candidate) continue;
+        const ms = Date.parse(candidate);
+        if (!Number.isNaN(ms) && ms > bestMs) {
+            bestMs = ms;
+            bestIso = candidate;
+        }
+    }
+    return bestIso;
+}
+
+export interface AdminUsageDeps {
+    usersDb?: Pick<DynamoDBHandler<typeof UserProfileSchema>, "scanAll">;
+    userPodcastsDb?: Pick<DynamoDBHandler<typeof SavedPodcastSchema>, "scanAll">;
+    episodeDb?: Pick<DynamoDBHandler<typeof Episode>, "scanAll">;
+    getDailyQuotaCounts?: (
+        userIds: string[],
+        now: Date
+    ) => Promise<Map<string, number>>;
+    dailyLimit?: number;
+    now?: () => Date;
+}
+
+export function createGetUsageAdminHandler(
+    deps: AdminUsageDeps = {}
+): apiCallHandler {
+    const users = deps.usersDb ?? usersDb;
+    const podcasts = deps.userPodcastsDb ?? userPodcastsAdminDb;
+    const episodes = deps.episodeDb ?? episodeAdminDb;
+    const getDailyQuotaCounts =
+        deps.getDailyQuotaCounts ??
+        ((userIds: string[], now: Date) =>
+            getDailyQuotaCountsForUsers(userIds, { now }));
+    const nowFn = deps.now ?? (() => new Date());
+
+    return {
+        path: "/admin/usage",
+        method: "GET",
+        requireAdmin: true,
+        handle: async () => {
+            try {
+                const now = nowFn();
+                const nowMs = now.getTime();
+                const dailyLimit = deps.dailyLimit ?? getDailyProcessingLimit();
+
+                const [userRows, subscriptionRows, episodeRows] =
+                    await Promise.all([
+                        users.scanAll(),
+                        podcasts.scanAll({
+                            projectionExpression: "user_id",
+                            itemSchema: SavedPodcastUsageProjectionSchema,
+                        }),
+                        episodes.scanAll({
+                            projectionExpression:
+                                "episode_guid, extraction_status, ads_removed_seconds, clean_audio_duration_seconds, ad_extraction_usage, requested_by_user_id, ad_flags",
+                            itemSchema: EpisodeUsageProjectionSchema,
+                        }),
+                    ]);
+
+                const quotaCounts = await getDailyQuotaCounts(
+                    userRows.map((u) => u.user_id),
+                    now
+                );
+
+                const subsByUser = new Map<string, number>();
+                for (const sub of subscriptionRows) {
+                    subsByUser.set(
+                        sub.user_id,
+                        (subsByUser.get(sub.user_id) ?? 0) + 1
+                    );
+                }
+
+                const flagsByUser = new Map<string, number>();
+                const requestedEpisodesByUser = new Map<string, number>();
+                let totalEpisodesCompleted = 0;
+                let totalEpisodesInProgress = 0;
+                let totalEpisodesFailed = 0;
+                let totalAdsRemovedSeconds = 0;
+                let totalCleanAudioSeconds = 0;
+                let totalOpenFlags = 0;
+                let totalLlmInputTokens = 0;
+                let totalLlmOutputTokens = 0;
+
+                for (const ep of episodeRows) {
+                    if (ep.extraction_status === transactionStatus.Completed) {
+                        totalEpisodesCompleted += 1;
+                    } else if (IN_PROGRESS_STATUSES.has(ep.extraction_status)) {
+                        totalEpisodesInProgress += 1;
+                    } else if (ep.extraction_status === transactionStatus.Error) {
+                        totalEpisodesFailed += 1;
+                    }
+
+                    if (
+                        typeof ep.ads_removed_seconds === "number" &&
+                        Number.isFinite(ep.ads_removed_seconds)
+                    ) {
+                        totalAdsRemovedSeconds += ep.ads_removed_seconds;
+                    }
+                    if (
+                        typeof ep.clean_audio_duration_seconds === "number" &&
+                        Number.isFinite(ep.clean_audio_duration_seconds)
+                    ) {
+                        totalCleanAudioSeconds += ep.clean_audio_duration_seconds;
+                    }
+                    if (ep.ad_extraction_usage) {
+                        totalLlmInputTokens +=
+                            ep.ad_extraction_usage.inputTokens ?? 0;
+                        totalLlmOutputTokens +=
+                            ep.ad_extraction_usage.outputTokens ?? 0;
+                    }
+                    if (ep.requested_by_user_id) {
+                        requestedEpisodesByUser.set(
+                            ep.requested_by_user_id,
+                            (requestedEpisodesByUser.get(
+                                ep.requested_by_user_id
+                            ) ?? 0) + 1
+                        );
+                    }
+                    for (const flag of ep.ad_flags ?? []) {
+                        totalOpenFlags += 1;
+                        flagsByUser.set(
+                            flag.user_id,
+                            (flagsByUser.get(flag.user_id) ?? 0) + 1
+                        );
+                    }
+                }
+
+                const dayCutoffMs = nowMs - 24 * 3600 * 1000;
+                const weekCutoffMs = nowMs - 7 * 24 * 3600 * 1000;
+                let approvedUsers = 0;
+                let revokedUsers = 0;
+                let activeLast24h = 0;
+                let activeLast7d = 0;
+                let jobsTodayTotal = 0;
+
+                const userUsage = userRows
+                    .map((user) => {
+                        if (user.status === "approved") approvedUsers += 1;
+                        else revokedUsers += 1;
+
+                        const lastActiveAt = pickLatestIsoTimestamp(
+                            user.last_active_at,
+                            user.last_processed_at,
+                            user.last_played_at
+                        );
+                        if (lastActiveAt) {
+                            const activeMs = Date.parse(lastActiveAt);
+                            if (!Number.isNaN(activeMs)) {
+                                if (activeMs >= dayCutoffMs) activeLast24h += 1;
+                                if (activeMs >= weekCutoffMs) activeLast7d += 1;
+                            }
+                        }
+
+                        const jobsToday = quotaCounts.get(user.user_id) ?? 0;
+                        jobsTodayTotal += jobsToday;
+
+                        const episodesProcessedCount = Math.max(
+                            user.episodes_processed_count ?? 0,
+                            requestedEpisodesByUser.get(user.user_id) ?? 0
+                        );
+
+                        return {
+                            user_id: user.user_id,
+                            email: user.email,
+                            role: user.role,
+                            status: user.status,
+                            created_at: user.created_at,
+                            last_active_at: lastActiveAt,
+                            last_processed_at: user.last_processed_at ?? null,
+                            last_played_at: user.last_played_at ?? null,
+                            jobs_today: jobsToday,
+                            daily_job_limit: dailyLimit,
+                            episodes_processed_count: episodesProcessedCount,
+                            audio_plays_count: user.audio_plays_count ?? 0,
+                            subscription_count: subsByUser.get(user.user_id) ?? 0,
+                            flags_submitted_count:
+                                flagsByUser.get(user.user_id) ?? 0,
+                        };
+                    })
+                    .sort((a, b) => {
+                        const aMs = a.last_active_at
+                            ? Date.parse(a.last_active_at)
+                            : -Infinity;
+                        const bMs = b.last_active_at
+                            ? Date.parse(b.last_active_at)
+                            : -Infinity;
+                        if (bMs !== aMs) return bMs - aMs;
+                        return a.email.localeCompare(b.email);
+                    });
+
+                return jsonResponse(200, {
+                    generated_at: now.toISOString(),
+                    daily_job_limit: dailyLimit,
+                    summary: {
+                        total_users: userRows.length,
+                        approved_users: approvedUsers,
+                        revoked_users: revokedUsers,
+                        active_last_24h: activeLast24h,
+                        active_last_7d: activeLast7d,
+                        jobs_today: jobsTodayTotal,
+                        total_episodes_processed: episodeRows.length,
+                        total_episodes_completed: totalEpisodesCompleted,
+                        total_episodes_in_progress: totalEpisodesInProgress,
+                        total_episodes_failed: totalEpisodesFailed,
+                        total_ads_removed_seconds: Math.round(
+                            totalAdsRemovedSeconds
+                        ),
+                        total_clean_audio_seconds: Math.round(
+                            totalCleanAudioSeconds
+                        ),
+                        total_subscriptions: subscriptionRows.length,
+                        total_open_flags: totalOpenFlags,
+                        total_llm_input_tokens: totalLlmInputTokens,
+                        total_llm_output_tokens: totalLlmOutputTokens,
+                    },
+                    users: userUsage,
+                });
+            } catch (error) {
+                console.error("Error computing admin usage metrics:", error);
+                return jsonResponse(500, { message: "Internal Server Error" });
+            }
+        },
+    };
+}
+
+export const GetUsageAdminHandler: apiCallHandler = createGetUsageAdminHandler();

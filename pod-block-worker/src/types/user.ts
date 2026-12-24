@@ -14,6 +14,11 @@ export const UserProfileSchema = z.object({
     invited_by: z.string().min(1).optional(),
     created_at: z.string().datetime(),
     updated_at: z.string().datetime(),
+    last_active_at: z.string().datetime().optional(),
+    episodes_processed_count: z.number().int().nonnegative().optional(),
+    last_processed_at: z.string().datetime().optional(),
+    audio_plays_count: z.number().int().nonnegative().optional(),
+    last_played_at: z.string().datetime().optional(),
 });
 
 export type UserProfile = z.infer<typeof UserProfileSchema>;

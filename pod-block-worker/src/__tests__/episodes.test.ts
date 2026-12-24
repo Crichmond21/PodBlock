@@ -157,11 +157,13 @@ describe("ProcessEpisodeHandler stale retry & DLQ handler", () => {
         };
         const write = jest.fn().mockResolvedValue(undefined);
         const sendSqs = jest.fn().mockResolvedValue(undefined);
+        const recordUsage = jest.fn().mockResolvedValue(undefined);
         const handler = createProcessEpisodeHandler({
             episodeDb: { read: jest.fn().mockResolvedValue(staleRecord), write },
             checkQuota: jest.fn().mockResolvedValue({ allowed: true, limit: 20 }),
             validateUrl: jest.fn().mockResolvedValue(new URL("https://cdn.example.com/ep1.mp3")),
             sendSqs,
+            recordUsage,
             nowMs: () => now,
         });
 
@@ -183,6 +185,7 @@ describe("ProcessEpisodeHandler stale retry & DLQ handler", () => {
         expect(res.statusCode).toBe(202);
         expect(write).toHaveBeenCalledTimes(1);
         expect(sendSqs).toHaveBeenCalledTimes(1);
+        expect(recordUsage).toHaveBeenCalledWith("u1");
     });
 
     it("parses DLQ records and marks failed non-completed episodes as Error", async () => {

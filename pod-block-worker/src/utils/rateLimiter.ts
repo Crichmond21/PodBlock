@@ -6,6 +6,19 @@ export interface QuotaCheckResult {
     limit: number;
 }
 
+let defaultRateLimitClient: DynamoDBClient | null = null;
+function getRateLimitClient(): DynamoDBClient {
+    if (!defaultRateLimitClient) {
+        defaultRateLimitClient = new DynamoDBClient({});
+    }
+    return defaultRateLimitClient;
+}
+
+export function getDailyProcessingLimit(): number {
+    const parsed = Number(process.env.MAX_NEW_JOBS_PER_USER_PER_DAY || "20");
+    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 20;
+}
+
 /**
  * Enforces a per-user daily cap on new episode processing jobs using an atomic
  * conditional DynamoDB counter with a 48-hour TTL.
@@ -19,15 +32,13 @@ export async function consumeDailyProcessingQuota(
         client?: DynamoDBClient;
     } = {}
 ): Promise<QuotaCheckResult> {
-    const dailyLimit =
-        options.dailyLimit ??
-        Number(process.env.MAX_NEW_JOBS_PER_USER_PER_DAY || "20");
+    const dailyLimit = options.dailyLimit ?? getDailyProcessingLimit();
     const tableName =
         options.tableName ??
         process.env.RATE_LIMITS_TABLE_NAME ??
         "PodBlock-RateLimits";
     const now = options.now ?? new Date();
-    const client = options.client ?? new DynamoDBClient({});
+    const client = options.client ?? getRateLimitClient();
 
     const dateKey = now.toISOString().slice(0, 10); // YYYY-MM-DD UTC
     const limitKey = `${userId}#${dateKey}`;

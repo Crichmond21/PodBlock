@@ -14,6 +14,7 @@ import {
   UserRole,
 } from "../types";
 import { formatDuration, formatRelativeDate } from "../utils/format";
+import { UsageDashboard } from "./UsageDashboard";
 
 interface AdminViewProps {
   me: MeResponse;
@@ -26,6 +27,7 @@ export function AdminView({ me }: AdminViewProps) {
   );
   const [loading, setLoading] = useState(true);
   const [loadingFlags, setLoadingFlags] = useState(true);
+  const [usageRefreshToken, setUsageRefreshToken] = useState(0);
   const [busyFlagIds, setBusyFlagIds] = useState<Record<string, boolean>>({});
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<UserRole>("user");
@@ -98,6 +100,7 @@ export function AdminView({ me }: AdminViewProps) {
               invite_email_error ? ` (${invite_email_error})` : ""
             }.`
       );
+      setUsageRefreshToken((n) => n + 1);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to invite user.");
     } finally {
@@ -121,6 +124,7 @@ export function AdminView({ me }: AdminViewProps) {
       setUsers((prev) =>
         prev.map((u) => (u.user_id === userId ? updated : u))
       );
+      setUsageRefreshToken((n) => n + 1);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : `Failed to ${action} user.`
@@ -142,6 +146,7 @@ export function AdminView({ me }: AdminViewProps) {
           )
           .filter((ep) => ep.flags.length > 0)
       );
+      setUsageRefreshToken((n) => n + 1);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to resolve ad flag."
@@ -159,6 +164,8 @@ export function AdminView({ me }: AdminViewProps) {
         </div>
       )}
       {notice && <div className="banner banner-info">{notice}</div>}
+
+      <UsageDashboard refreshToken={usageRefreshToken} />
 
       <section className="card stack">
         <h2 className="section-title">Invite user</h2>

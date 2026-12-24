@@ -1,6 +1,7 @@
 import { APIGatewayProxyEventV2 } from "aws-lambda";
 import {
     ApproveUserAdminHandler,
+    GetUsageAdminHandler,
     InviteUserAdminHandler,
     ListFlagsAdminHandler,
     ListUsersAdminHandler,
@@ -55,6 +56,7 @@ function getRestHandler(): RestHandler {
         apiRestHandler.register(RevokeUserAdminHandler);
         apiRestHandler.register(ListFlagsAdminHandler);
         apiRestHandler.register(ResolveFlagAdminHandler);
+        apiRestHandler.register(GetUsageAdminHandler);
     }
     return apiRestHandler;
 }

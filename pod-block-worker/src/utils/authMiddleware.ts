@@ -2,6 +2,7 @@ import { APIGatewayProxyEventV2 } from "aws-lambda";
 import { UserProfile, UserProfileSchema } from "../types/user";
 import { DynamoDBHandler } from "./dynamoDBHandler";
 import { ApiResponse, jsonResponse } from "./restHandler";
+import { recordUserActivity } from "./userUsage";
 
 export interface AuthContext {
     user_id: string;
@@ -50,11 +51,19 @@ export function extractJwtClaims(
  */
 export async function authenticateAndAuthorize(
     event: APIGatewayProxyEventV2,
-    usersDb: DynamoDBHandler<typeof UserProfileSchema> = new DynamoDBHandler(
-        UserProfileSchema,
-        getUsersTableName()
-    )
-): Promise<{ auth?: AuthContext; errorResponse?: ApiResponse }> {
+    usersDb: Pick<
+        DynamoDBHandler<typeof UserProfileSchema>,
+        "read" | "write"
+    > &
+        Partial<
+            Pick<DynamoDBHandler<typeof UserProfileSchema>, "updateFields">
+        > = new DynamoDBHandler(UserProfileSchema, getUsersTableName()),
+    options: { now?: Date } = {}
+): Promise<{
+    auth?: AuthContext;
+    errorResponse?: ApiResponse;
+    backgroundWork?: Promise<void>;
+}> {
     const { sub, email, groups } = extractJwtClaims(event);
 
     if (!sub) {
@@ -78,7 +87,7 @@ export async function authenticateAndAuthorize(
             };
         }
 
-        const now = new Date().toISOString();
+        const now = (options.now ?? new Date()).toISOString();
         profile = {
             user_id: sub,
             email,
@@ -86,8 +95,17 @@ export async function authenticateAndAuthorize(
             status: "approved",
             created_at: now,
             updated_at: now,
+            last_active_at: now,
         };
         await usersDb.write(profile);
+        return {
+            auth: {
+                user_id: profile.user_id,
+                email: profile.email,
+                role: profile.role,
+                status: profile.status,
+            },
+        };
     }
 
     if (profile.status !== "approved") {
@@ -99,6 +117,15 @@ export async function authenticateAndAuthorize(
         };
     }
 
+    // Run throttled activity update concurrently with downstream handler work.
+    const backgroundWork =
+        typeof usersDb.updateFields === "function"
+            ? recordUserActivity(profile.user_id, profile.last_active_at, {
+                  now: options.now,
+                  usersDb: { updateFields: usersDb.updateFields.bind(usersDb) },
+              })
+            : undefined;
+
     return {
         auth: {
             user_id: profile.user_id,
@@ -106,5 +133,6 @@ export async function authenticateAndAuthorize(
             role: profile.role,
             status: profile.status,
         },
+        ...(backgroundWork ? { backgroundWork } : {}),
     };
 }

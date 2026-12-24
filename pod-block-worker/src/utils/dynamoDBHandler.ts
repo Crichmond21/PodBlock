@@ -126,11 +126,13 @@ export class DynamoDBHandler<T extends z.ZodTypeAny> {
     }
   }
 
-  async scanAll(options?: {
+  async scanAll<S extends z.ZodTypeAny = T>(options?: {
     filterExpression?: string;
     expressionAttributeNames?: Record<string, string>;
     expressionAttributeValues?: Record<string, any>;
-  }): Promise<Array<z.infer<T>>> {
+    projectionExpression?: string;
+    itemSchema?: S;
+  }): Promise<Array<z.infer<S>>> {
     const params: any = {
       TableName: this.tableName,
     };
@@ -141,9 +143,14 @@ export class DynamoDBHandler<T extends z.ZodTypeAny> {
         removeUndefinedValues: true,
       });
     }
+    if (options?.projectionExpression) {
+      params.ProjectionExpression = options.projectionExpression;
+    }
+
+    const schema = (options?.itemSchema ?? this.schema) as S;
 
     try {
-      const allItems: Array<z.infer<T>> = [];
+      const allItems: Array<z.infer<S>> = [];
       let lastKey: Record<string, any> | undefined;
       do {
         const response = await this.client.send(
@@ -152,7 +159,7 @@ export class DynamoDBHandler<T extends z.ZodTypeAny> {
           )
         );
         for (const item of response.Items ?? []) {
-          allItems.push(this.schema.parse(unmarshall(item)));
+          allItems.push(schema.parse(unmarshall(item)));
         }
         lastKey = response.LastEvaluatedKey;
       } while (lastKey);
