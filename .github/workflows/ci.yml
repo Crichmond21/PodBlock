@@ -39,11 +39,48 @@ jobs:
       - name: Install dependencies
         run: npm ci --ignore-scripts
 
-      - name: Typecheck
-        run: npx tsc --noEmit
+      - name: Typecheck & compile
+        run: |
+          npx tsc --noEmit
+          npx tsc
+          test -f dist/entries/api.js
+          test -f dist/entries/consumer.js
+          test -f dist/entries/dlq.js
 
       - name: Run tests
         run: npm test
+
+  worker-docker:
+    name: Worker Docker Builds
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build API Lambda image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./pod-block-worker
+          file: ./pod-block-worker/Dockerfile.podcast_data
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha,scope=ci-api
+          cache-to: type=gha,mode=max,scope=ci-api
+
+      - name: Build Consumer Lambda image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./pod-block-worker
+          file: ./pod-block-worker/Dockerfile.consumer
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha,scope=ci-consumer
+          cache-to: type=gha,mode=max,scope=ci-consumer
 
   web:
     name: Web Typecheck & Build
