@@ -177,7 +177,13 @@ export function parseRssFeedXml(
     const parser = new XMLParser({
         ignoreAttributes: false,
         attributeNamePrefix: "@_",
-        processEntities: false,
+        processEntities: {
+            enabled: true,
+            maxEntityCount: 50,
+            maxTotalExpansions: 500,
+            maxExpandedLength: 50000,
+            maxEntitySize: 2000,
+        },
         isArray: (name) => name === "item",
     });
 

@@ -337,10 +337,7 @@ resources:
                 - Effect: Allow
                   Action:
                     - ses:SendEmail
-                  Resource: !If
-                    - HasSesSender
-                    - ${env:SES_SOURCE_ARN, ''}
-                    - "*"
+                  Resource: "arn:aws:ses:${aws:region}:${aws:accountId}:identity/*"
 
     ConsumerServiceRole:
       Type: AWS::IAM::Role
