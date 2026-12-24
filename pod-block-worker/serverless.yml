@@ -164,7 +164,7 @@ functions:
       - sqs:
           arn: "arn:aws:sqs:us-east-1:${aws:accountId}:pod-block-podcast-queue"
           batchSize: 1
-          maximumConcurrency: 3
+          maximumConcurrency: 20
           functionResponseType: ReportBatchItemFailures
 
   dlq_handler:
