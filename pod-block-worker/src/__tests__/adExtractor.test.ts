@@ -181,7 +181,7 @@ describe("adExtractor", () => {
             client: mockClient as any,
         });
 
-        expect(result.modelId).toBe("us.amazon.nova-lite-v1:0");
+        expect(result.modelId).toBe("us.amazon.nova-2-lite-v1:0");
         expect(result.ad_intervals[0].reason).toBe("Detected advertisement segment");
     });
 
@@ -1572,5 +1572,179 @@ describe("adExtractor", () => {
         expect(result.ad_intervals).toHaveLength(1);
         expect(result.ad_intervals[0].startSeconds).toBe(140);
         expect(result.ad_intervals[0].endSeconds).toBe(175);
+    });
+
+    it("completes open mid-sentence Whisper splits on endSegmentId and prompts Pass 2 to keep all back-to-back sponsors", async () => {
+        const trans: NormalizedTranscription = {
+            durationSeconds: 300,
+            text: "Most AI tools are still answering questions while perplexity computer is completing full projects. This episode is brought to you by TrueCar. Link is in the show notes.",
+            segments: [
+                {
+                    id: 0,
+                    start: 100,
+                    end: 130,
+                    text: "Try Perplexity at pplx.ai slash cars. Most AI tools are still answering questions",
+                },
+                {
+                    id: 1,
+                    start: 130,
+                    end: 135,
+                    text: "while perplexity computer is completing full projects.",
+                },
+                {
+                    id: 2,
+                    start: 135,
+                    end: 195,
+                    text: "This episode is brought to you by TrueCar. Check TrueCar before you buy. Link is in the show notes.",
+                },
+                {
+                    id: 3,
+                    start: 195,
+                    end: 240,
+                    text: "Here is a good question for Nick about weight savings.",
+                },
+            ],
+        };
+        const mockClient = {
+            send: jest
+                .fn()
+                .mockResolvedValueOnce({
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 200, outputTokens: 40 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "p1-only-first",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 0,
+                                                    endSegmentId: 1, // mid-sentence split before lowercase #2 ("while...")
+                                                    confidence: "high",
+                                                    adType: "host_read",
+                                                    sponsor: "Perplexity AI",
+                                                    reason: "Perplexity CTA",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                })
+                .mockResolvedValueOnce({
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 150, outputTokens: 60 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "p2-both",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 0,
+                                                    endSegmentId: 1,
+                                                    confidence: "high",
+                                                    adType: "host_read",
+                                                    sponsor: "Perplexity AI",
+                                                    reason: "Perplexity CTA",
+                                                },
+                                                {
+                                                    startSegmentId: 3,
+                                                    endSegmentId: 5,
+                                                    confidence: "high",
+                                                    adType: "host_read",
+                                                    sponsor: "TrueCar",
+                                                    reason: "TrueCar back-to-back sponsor read",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                }),
+        };
+
+        const result = await extractAdIntervals(trans, {
+            client: mockClient as any,
+        });
+        const pass2Cmd = mockClient.send.mock.calls[1][0];
+        expect(pass2Cmd.input.modelId).toBe("us.amazon.nova-pro-v1:0");
+        const pass2System = pass2Cmd.input.system
+            .map((s: any) => s.text)
+            .join("\n");
+        expect(pass2System).toMatch(/NEVER drop a back-to-back 2nd or 3rd sponsor read/i);
+        expect(result.ad_intervals).toHaveLength(1);
+        expect(result.ad_intervals[0].startSeconds).toBe(100);
+        expect(result.ad_intervals[0].endSeconds).toBe(195);
+        expect(result.ad_intervals[0].sponsor).toBe("Perplexity AI, TrueCar");
+    });
+
+    it("drops sponsorless dynamic_insertion hallucinations (e.g. false pre-roll over host intro)", async () => {
+        const introTrans: NormalizedTranscription = {
+            durationSeconds: 300,
+            text: "Hello and welcome to this CarPod. Today we answer questions.",
+            segments: [
+                {
+                    id: 0,
+                    start: 0,
+                    end: 55,
+                    text: "Hello and welcome to a special holiday episode of this CarPod. Today we answer questions.",
+                },
+                {
+                    id: 1,
+                    start: 55,
+                    end: 120,
+                    text: "First question is about dream wedding cars.",
+                },
+            ],
+        };
+        const mockClient = {
+            send: jest.fn().mockResolvedValueOnce({
+                stopReason: "tool_use",
+                usage: { inputTokens: 120, outputTokens: 35 },
+                output: {
+                    message: {
+                        role: "assistant",
+                        content: [
+                            {
+                                toolUse: {
+                                    toolUseId: "p1-hallucinated-preroll",
+                                    name: "record_ad_intervals",
+                                    input: {
+                                        ad_intervals: [
+                                            {
+                                                startSegmentId: 0,
+                                                endSegmentId: 0,
+                                                confidence: "high",
+                                                adType: "dynamic_insertion",
+                                                reason: "Pre-roll ad block detected before the hosts' welcome.",
+                                            },
+                                        ],
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                },
+            }),
+        };
+
+        const result = await extractAdIntervals(introTrans, {
+            refineBoundaries: false,
+            client: mockClient as any,
+        });
+        expect(result.ad_intervals).toEqual([]);
     });
 });

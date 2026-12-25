@@ -445,6 +445,102 @@ const SCENARIOS: AdExtractionScenario[] = [
             { label: "Entire ad-free episode", startSeconds: 0.0, endSeconds: 162.0 },
         ],
     },
+
+    {
+        name: "7. Real Flagged Regression (THIS CAR POD! EP143 v2: zero DAI + back-to-back Perplexity AI & TrueCar + Drive with Jim Farley exact boundaries)",
+        podcastTitle: "THIS CAR POD! with Doug DeMuro & Friends!",
+        episodeTitle: "Doug's Dream Cars, Reviewing 90s Concept Cars, and What Is Peak Car? THIS CAR POD! EP143",
+        episodeDescription:
+            "Have a question you want answered on the podcast next week? Ask HERE https://crsnbds.com/PODQUESTIONS " +
+            "Welcome to THIS CAR POD! Doug DeMuro & Friends offers weekly expert insight and opinion on breaking automotive stories, the car market, and audience Q&A. " +
+            "Thank you to our sponsors! " +
+            "Perplexity AI - Start your free trial of Perplexity Computer today at PPLX.ai/cars and experience the next phase of AI. #ad " +
+            "TrueCar - A better deal starts with better data at: TrueCar.com/DOUG " +
+            "Drive w/ Jim Farley - DRIVE with Jim Farley - Listen to the latest episodes at https://lnk.to/drivewithjimfarleyPS!thiscarpod " +
+            "Chapters: 00:00 THIS CAR POD! 01:09 UnAnswered Community Questions",
+        transcription: buildTranscription([
+            // Direct show start with ZERO pre-roll DAI (0 - 30)
+            [0.0, 11.0, "Hello and welcome to a special holiday episode of this CarPod."],
+            [11.0, 15.1, "I'm Nick and I'm Kenan. And today we're going to be answering questions."],
+            [15.1, 21.9, "We don't have any car news. We don't have any cars because we recorded this weeks ago."],
+            [21.9, 31.0, "It's like a bottom of depreciation curves. It's like we are right where we want to be. Like I'm stoked on that."],
+            [31.0, 36.0, "Yeah, that's true. I agree. So it depends. As with everything, it depends. Depends on what you determine as the peak."],
+            // Exact real Whisper segments for Perplexity AI (36.0 - 85.8) + back-to-back TrueCar (85.8 - 154.9)
+            [36.0, 39.6, "Every AI expert I follow swears by a different tool."],
+            [39.6, 42.9, "So every project starts with, do I use this one or that one?"],
+            [42.9, 46.1, "Last month, I went down a Rolls-Royce Phantom rabbit hole,"],
+            [46.1, 48.3, "pulling market prices, comparing model years,"],
+            [48.3, 51.7, "figuring out what one actually costs to keep on the road and so much more."],
+            [51.7, 56.1, "One AI was better at research, another writing, and none of them finished the job."],
+            [56.1, 58.2, "I spent more time picking tools and getting anywhere."],
+            [58.2, 60.8, "That's why I'm hooked on per plexity computer."],
+            [60.8, 64.7, "Instead of being locked into one model, you get them all, and it picks the right one for every step."],
+            [64.7, 67.6, "I just tell it what I need, and it keeps going until the project's done."],
+            [67.6, 71.5, "For limited time only, our listeners can try perplexity computer for free."],
+            [71.5, 75.0, "Head to pplx.ai slash cars."],
+            [75.0, 80.0, "That's pplx.ai slash cars to try computer today."],
+            [80.0, 82.7, "Most AI tools are still answering questions"],
+            [82.7, 85.8, "while perplexity computer is completing full projects."],
+            [85.8, 89.8, "This episode of this car pod is brought to you by TrueCar,"],
+            [89.8, 96.4, "which is good timing because I'm about to go shopping for a Jeep Wrangler 392 to replace my convertible G-Wag."],
+            [96.4, 101.0, "And before I buy it, I'll absolutely be using the curve on TrueCar."],
+            [101.0, 106.8, "It's a real bell curve of what people actually paid for the exact same car near you."],
+            [106.8, 111.4, "I keep a leaderboard of every Doug's score, so obviously, I love it chart."],
+            [111.4, 117.3, "Sticker prices marked the peak is what most people paid to the left. People paid less to the right more."],
+            [117.3, 122.3, "And TrueCar certified dealers give you private offers below what others paid."],
+            [122.3, 127.2, "TrueCar stacks your manufacturer, dealer, and true car member incentives in one place."],
+            [127.2, 131.0, "And eligible shoppers can save 10% or more on their next car."],
+            [131.0, 136.2, "Lock it in with a saving certificate in your Apple or Google Wallet, show it, drive away."],
+            [136.2, 141.1, "So that's true car. The truth about what cars are worth. The data to back it up."],
+            [141.1, 149.3, "And the confidence to know you paid a fair price. Because when I buy my 392, I don't want to pay more than I should. And I want it to be easy."],
+            [149.3, 154.9, "Save time, save money, check TrueCar before you buy. Link is in the show notes."],
+            // Resumed Q&A (154.9 - 215.0)
+            [154.9, 162.9, "Here's a good question for Nick, who's very excited about getting his Gyarados Super Leger back today, from Brian Smith 5364."],
+            [162.9, 173.0, "What level of weight savings should an automaker achieve actually get some props? 5% of the car's weight? 10%."],
+            [173.0, 185.0, "It seems like so many lightweight packages save less weight than the difference of a given driver variation."],
+            [185.0, 198.0, "Look at that Youabian Puma photo. The guy who made the car lost his mind when people reacted to it."],
+            [198.0, 205.0, "These people know nothing. They can't see anything there. They have no taste."],
+            // Exact real Whisper segments for Drive with Jim Farley (205.0 - 251.8)
+            [205.0, 210.2, "Gosh, if you've seen Ford versus Ferrari, you've seen Robert Nagel's work."],
+            [210.2, 212.5, "He designed the race action for that movie."],
+            [212.7, 216.6, "And he just sat down with the guy who actually runs forward on the new season of"],
+            [216.6, 217.9, "drive with Jim Farley."],
+            [217.9, 224.1, "It's a podcast where Jim talked to some of his favorite people about what they drive and what drives them to succeed."],
+            [224.1, 230.6, "Nagel gets into how they staged the chaotic Le Mans start plus the driving rig he invented that earned him an Academy Award."],
+            [230.6, 237.3, "Formula Drift champ, Vaughn getting junior in this season two is on talking about the discipline of having fun."],
+            [237.3, 242.2, "I checked out a few episodes and at an hour and a half each, they're perfect for a drive."],
+            [242.4, 247.2, "start with the Nagle one. To listen to Drive with Jim Farley, search for Drive with Jim Farley"],
+            [247.2, 251.8, "and your podcast app. That's Drive with Jim Farley."],
+            // Resumed Q&A (251.8 - 285.0) — must NOT bleed into #824 ("Do you, Doug...")
+            [251.8, 255.6, "Do you, Doug, if you were going to approach for a considered role as a consultant for a car"],
+            [255.6, 266.8, "manufacturer similar to Harry Metcalf in his time at Jaguar, would you consider the opportunity if it arose, if it has not already?"],
+            [266.8, 280.0, "You know what, this question actually sent me down like a personal existential crisis because I realized that was my dream forever and I would definitely not do it anymore."],
+            [280.0, 290.0, "We got anything else? What do you wish for from Santa this year? A long hug from Nick. Come here, buddy."],
+        ]),
+        expectedAds: [
+            {
+                label: "Back-to-back Perplexity AI + TrueCar (must NOT drop TrueCar!)",
+                startSeconds: 36.0,
+                endSeconds: 154.9,
+                maxStartErrorSeconds: 8,
+                maxEndErrorSeconds: 3,
+                expectedSponsors: ["perplexity", "truecar"],
+            },
+            {
+                label: "Drive with Jim Farley (must stop before 'Do you, Doug...')",
+                startSeconds: 205.0,
+                endSeconds: 251.8,
+                maxStartErrorSeconds: 8,
+                maxEndErrorSeconds: 2,
+                expectedSponsors: ["jim farley"],
+            },
+        ],
+        protectedSpans: [
+            { label: "Direct show start (no pre-roll DAI)", startSeconds: 0.0, endSeconds: 35.0 },
+            { label: "Weight savings & Puma Q&A", startSeconds: 156.0, endSeconds: 204.0 },
+            { label: "OEM consultant Q&A & sign-off (no post-roll DAI)", startSeconds: 252.5, endSeconds: 290.0 },
+        ],
+    },
 ];
 
 describe("Ad extraction E2E across podcast genres (live Bedrock)", () => {
