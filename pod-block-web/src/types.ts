@@ -160,9 +160,15 @@ export interface FlaggedEpisodeSummary {
   flags: AdFlag[];
 }
 
+export interface AudioKeepSegment {
+  startSeconds: number;
+  endSeconds: number;
+}
+
 export interface EpisodeDetail extends EpisodeSummary {
   mp3_rss_link: string;
   ad_intervals: AdInterval[] | null;
+  kept_audio_segments?: AudioKeepSegment[] | null;
   ad_extraction_model: string | null;
   ad_flags?: AdFlag[];
   original_audio_available: boolean;
@@ -174,6 +180,8 @@ export interface EpisodeAudioResponse {
   duration_seconds: number | null;
   ads_removed_seconds: number | null;
   variant?: AudioVariant;
+  kept_audio_segments?: AudioKeepSegment[] | null;
+  ad_intervals?: AdInterval[] | null;
 }
 
 export interface AdminUsageSummary {

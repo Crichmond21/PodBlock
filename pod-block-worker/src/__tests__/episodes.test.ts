@@ -39,9 +39,13 @@ describe("episodes detail & audio helpers", () => {
                 reason: "Host read sponsor break",
             },
         ],
+        kept_audio_segments: [
+            { startSeconds: 0, endSeconds: 60 },
+            { startSeconds: 180, endSeconds: 3120 },
+        ],
     };
 
-    it("maps episode detail including ad_intervals, mp3_rss_link, and original availability", () => {
+    it("maps episode detail including ad_intervals, kept_audio_segments, mp3_rss_link, and original availability", () => {
         const detail = toEpisodeDetail(baseEpisode);
 
         expect(detail.episode_id).toBe("ep-1");
@@ -50,6 +54,10 @@ describe("episodes detail & audio helpers", () => {
         expect(detail.ad_count).toBe(1);
         expect(detail.ad_intervals).toHaveLength(1);
         expect(detail.ad_intervals?.[0].sponsor).toBe("Acme");
+        expect(detail.kept_audio_segments).toEqual([
+            { startSeconds: 0, endSeconds: 60 },
+            { startSeconds: 180, endSeconds: 3120 },
+        ]);
     });
 
     it("returns presigned S3 URL for original audio when present in S3", async () => {
@@ -73,6 +81,8 @@ describe("episodes detail & audio helpers", () => {
         expect(body.url).toBe("https://s3.example.com/audio.mp3?sig=1");
         expect(body.expires_in).toBe(14400);
         expect(body.variant).toBe("original");
+        expect(body.kept_audio_segments).toEqual(baseEpisode.kept_audio_segments);
+        expect(body.ad_intervals).toBeUndefined();
     });
 
     it("falls back to mp3_rss_link for original audio when S3 object expired (NotFound)", async () => {
@@ -98,7 +108,46 @@ describe("episodes detail & audio helpers", () => {
         const body = JSON.parse(res.body!);
         expect(body.url).toBe("https://cdn.example.com/ep1.mp3");
         expect(body.expires_in).toBe(0);
+        expect(body.kept_audio_segments).toEqual(baseEpisode.kept_audio_segments);
         expect(signUrl).not.toHaveBeenCalled();
+    });
+
+    it("returns kept_audio_segments for clean audio and falls back to ad_intervals when kept_audio_segments is absent", async () => {
+        const cleanHandler = createGetEpisodeAudioHandler({
+            episodeDb: { read: jest.fn().mockResolvedValue(baseEpisode) },
+            signUrl: jest
+                .fn()
+                .mockResolvedValue("https://s3.example.com/clean.mp3?sig=1") as any,
+        });
+
+        const cleanRes = await cleanHandler.handle({
+            method: "GET",
+            path: "/episodes/ep-1/audio",
+            pathParams: { episodeId: "ep-1" },
+            queryParams: { variant: "clean" },
+        });
+        expect(cleanRes.statusCode).toBe(200);
+        const cleanBody = JSON.parse(cleanRes.body!);
+        expect(cleanBody.kept_audio_segments).toEqual(baseEpisode.kept_audio_segments);
+        expect(cleanBody.ad_intervals).toBeUndefined();
+
+        const { kept_audio_segments: _omitted, ...legacyEpisode } = baseEpisode;
+        const legacyHandler = createGetEpisodeAudioHandler({
+            episodeDb: { read: jest.fn().mockResolvedValue(legacyEpisode) },
+            signUrl: jest
+                .fn()
+                .mockResolvedValue("https://s3.example.com/clean.mp3?sig=2") as any,
+        });
+        const legacyRes = await legacyHandler.handle({
+            method: "GET",
+            path: "/episodes/ep-1/audio",
+            pathParams: { episodeId: "ep-1" },
+            queryParams: { variant: "clean" },
+        });
+        expect(legacyRes.statusCode).toBe(200);
+        const legacyBody = JSON.parse(legacyRes.body!);
+        expect(legacyBody.kept_audio_segments).toBeNull();
+        expect(legacyBody.ad_intervals).toEqual(baseEpisode.ad_intervals);
     });
 });
 
