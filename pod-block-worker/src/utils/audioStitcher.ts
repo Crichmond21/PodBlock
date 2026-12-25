@@ -422,19 +422,51 @@ export function buildFfmpegFilterScript(
         outputLabels.push(label);
     });
 
-    chains.push(`${outputLabels.join("")}concat=n=${keepSegments.length}:v=0:a=1[out]`);
+    // Repack concatenated audio into fresh, fixed-size 1152-sample frames so
+    // libmp3lame never receives a short/unpadded AVFrame sliced by atrim.
+    chains.push(
+        `${outputLabels.join("")}concat=n=${keepSegments.length}:v=0:a=1,aresample=async=1:first_pts=0,asetnsamples=n=1152:p=1[out]`
+    );
     return chains.join(";\n");
+}
+
+export interface StitchCleanAudioOptions {
+    runFfmpeg?: (args: string[]) => Promise<void>;
+}
+
+function defaultRunFfmpeg(args: string[]): Promise<void> {
+    const ffmpegBin = getFfmpegBinary();
+    return new Promise<void>((resolve, reject) => {
+        execFile(
+            ffmpegBin,
+            args,
+            { maxBuffer: 10 * 1024 * 1024 },
+            (error, _stdout, stderr) => {
+                if (error) {
+                    reject(
+                        new Error(
+                            `ffmpeg ad-stitch failed: ${stderr || error.message}`
+                        )
+                    );
+                    return;
+                }
+                resolve();
+            }
+        );
+    });
 }
 
 /**
  * Creates a clean MP3 with ad intervals removed. If there is only a single full-duration
  * segment (no ads to remove), copies the original MP3 directly without re-encoding.
+ * Falls back to an intermediate PCM WAV render if direct libmp3lame encoding fails.
  */
 export async function stitchCleanAudio(
     inputPath: string,
     outputPath: string,
     keepSegments: AudioKeepSegment[],
-    totalDurationSeconds: number
+    totalDurationSeconds: number,
+    options: StitchCleanAudioOptions = {}
 ): Promise<void> {
     if (
         keepSegments.length === 1 &&
@@ -445,56 +477,85 @@ export async function stitchCleanAudio(
         return;
     }
 
-    const ffmpegBin = getFfmpegBinary();
-    const filterScriptPath = path.join(
-        path.dirname(outputPath),
-        `${path.basename(outputPath, path.extname(outputPath))}_filter.txt`
-    );
+    const runFfmpeg = options.runFfmpeg ?? defaultRunFfmpeg;
+    const outputBase = path.basename(outputPath, path.extname(outputPath));
+    const outputDir = path.dirname(outputPath);
+    const filterScriptPath = path.join(outputDir, `${outputBase}_filter.txt`);
+    const fallbackWavPath = path.join(outputDir, `${outputBase}_fallback.wav`);
 
     const filterScript = buildFfmpegFilterScript(keepSegments);
     fs.writeFileSync(filterScriptPath, filterScript, "utf-8");
 
     try {
-        await new Promise<void>((resolve, reject) => {
-            execFile(
-                ffmpegBin,
-                [
-                    "-y",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    inputPath,
-                    "-filter_complex_script",
-                    filterScriptPath,
-                    "-map",
-                    "[out]",
-                    "-vn",
-                    "-map_metadata",
-                    "0",
-                    "-c:a",
-                    "libmp3lame",
-                    "-q:a",
-                    "4",
-                    outputPath,
-                ],
-                { maxBuffer: 10 * 1024 * 1024 },
-                (error, _stdout, stderr) => {
-                    if (error) {
-                        reject(
-                            new Error(
-                                `ffmpeg ad-stitch failed: ${stderr || error.message}`
-                            )
-                        );
-                        return;
-                    }
-                    resolve();
-                }
+        try {
+            await runFfmpeg([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                inputPath,
+                "-filter_complex_script",
+                filterScriptPath,
+                "-map",
+                "[out]",
+                "-vn",
+                "-map_metadata",
+                "0",
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "4",
+                outputPath,
+            ]);
+        } catch (directError) {
+            console.warn(
+                "Direct MP3 ad-stitch failed; retrying via intermediate PCM WAV:",
+                directError instanceof Error ? directError.message : directError
             );
-        });
+            await runFfmpeg([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                inputPath,
+                "-filter_complex_script",
+                filterScriptPath,
+                "-map",
+                "[out]",
+                "-vn",
+                "-c:a",
+                "pcm_s16le",
+                fallbackWavPath,
+            ]);
+            await runFfmpeg([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                inputPath,
+                "-i",
+                fallbackWavPath,
+                "-map",
+                "1:a",
+                "-vn",
+                "-map_metadata",
+                "0",
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "4",
+                outputPath,
+            ]);
+        }
     } finally {
         if (fs.existsSync(filterScriptPath)) {
             fs.unlinkSync(filterScriptPath);
+        }
+        if (fs.existsSync(fallbackWavPath)) {
+            fs.unlinkSync(fallbackWavPath);
         }
     }
 }
