@@ -1,0 +1,548 @@
+import { extractAdIntervals } from "../utils/adExtractor";
+import { NormalizedTranscription, TranscriptionSegment } from "../utils/audioChunker";
+import { AdInterval } from "../types/episode";
+
+/**
+ * Live end-to-end tests of LLM ad extraction (AWS Bedrock) across 6 compact,
+ * representative podcast archetypes grounded in real Whisper transcripts:
+ *
+ *  1. Automotive Talk / Megaphone (THIS CAR POD! EP143):
+ *     pre-roll DAI, opening-hook host read + back-to-back sponsor, non-URL podcast
+ *     cross-promo ("Drive with Jim Farley"), host joke trap, post-roll DAI + EOF tail.
+ *  2. True Crime Narrative (Casefile):
+ *     multi-sponsor mid-roll pod (break bumper + Monday.com + Ethos + Claude) without
+ *     stopping early after the first/second ad.
+ *  3. Pop Culture / Comedy (Good Noticings):
+ *     pre-roll DAI + mid-roll back-to-back podcast cross-promos with rhetorical-question
+ *     opening hook and "wherever you get your podcasts" CTA + non-ad AI discussion trap.
+ *  4. Independent True Crime (10 to Life):
+ *     pre-roll DAI + host Patreon spot with trailing "/handle" CTA segment + editorial
+ *     listener-tip email outreach false-positive trap.
+ *  5. Reality TV / Entertainment Recap (RHAP):
+ *     stacked pre-roll DAI (Whisper-garbled brand) + stacked mid-roll DAI (Meta + Kia
+ *     dealer CTA) followed immediately by host read (Quince) without bleeding into show.
+ *  6. Ad-Free Policy / Economics Talk (Words & Numbers):
+ *     strict zero-ad control with brand/tech/AI mentions and host sign-off.
+ *
+ * Run via: npm run test:e2e:ads
+ * Excluded from `npm test` to keep unit CI deterministic and free of AWS costs.
+ */
+
+interface ExpectedAdBlock {
+    label: string;
+    startSeconds: number;
+    endSeconds: number;
+    /** Max allowed error (in seconds) on start and end boundaries. */
+    maxStartErrorSeconds?: number;
+    maxEndErrorSeconds?: number;
+    /** Substrings expected to appear in combined sponsor labels covering this block. */
+    expectedSponsors?: string[];
+}
+
+interface ProtectedNonAdSpan {
+    label: string;
+    startSeconds: number;
+    endSeconds: number;
+}
+
+interface AdExtractionScenario {
+    name: string;
+    podcastTitle: string;
+    episodeTitle: string;
+    episodeDescription?: string;
+    transcription: NormalizedTranscription;
+    expectedAds: ExpectedAdBlock[];
+    protectedSpans: ProtectedNonAdSpan[];
+}
+
+function buildTranscription(
+    lines: Array<[number, number, string]>,
+    durationSeconds?: number
+): NormalizedTranscription {
+    const segments: TranscriptionSegment[] = lines.map(([start, end, text], idx) => ({
+        id: idx,
+        start,
+        end,
+        text,
+    }));
+    const lastEnd = segments[segments.length - 1]?.end ?? 0;
+    return {
+        text: segments.map((s) => s.text).join(" "),
+        durationSeconds: durationSeconds ?? lastEnd,
+        segments,
+    };
+}
+
+function overlapSeconds(aStart: number, aEnd: number, bStart: number, bEnd: number): number {
+    return Math.max(0, Math.min(aEnd, bEnd) - Math.max(aStart, bStart));
+}
+
+function findCoveringIntervals(intervals: AdInterval[], block: ExpectedAdBlock): AdInterval[] {
+    return intervals.filter(
+        (i) => overlapSeconds(i.startSeconds, i.endSeconds, block.startSeconds, block.endSeconds) > 0
+    );
+}
+
+const SCENARIOS: AdExtractionScenario[] = [
+    {
+        name: "1. Automotive Talk / Megaphone (pre-roll DAI, back-to-back host reads w/ hook, non-URL podcast promo, joke trap, post-roll DAI + EOF tail)",
+        podcastTitle: "THIS CAR POD! with Doug DeMuro & Friends!",
+        episodeTitle: "Doug's Dream Cars, Reviewing 90s Concept Cars, and What Is Peak Car? THIS CAR POD! EP143",
+        episodeDescription:
+            "Have a question you want answered on the podcast next week? Ask HERE https://crsnbds.com/PODQUESTIONS " +
+            "Thank you to our sponsors! " +
+            "Perplexity AI - Start your free trial of Perplexity Computer today at PPLX.ai/cars and experience the next phase of AI. #ad " +
+            "TrueCar - A better deal starts with better data at: TrueCar.com/DOUG " +
+            "Drive w/ Jim Farley - DRIVE with Jim Farley - Listen to the latest episodes at https://lnk.to/drivewithjimfarleyPS!thiscarpod " +
+            "Chapters: 00:00 THIS CAR POD! 01:09 UnAnswered Community Questions",
+        transcription: buildTranscription(
+            [
+                // Pre-roll DAI: Coca-Cola + Mike & Ike (0.00 - 59.80)
+                [0.0, 3.0, "Finish your essay a day early?"],
+                [3.0, 4.4, "That deserves a..."],
+                [4.4, 8.12, "Finally folded that laundry!"],
+                [8.12, 14.0, "Parallel parked on the first try?"],
+                [14.0, 18.8, "No matter what you accomplish today,"],
+                [18.8, 21.44, "celebrate with an ice-cold Coca-Cola!"],
+                [21.44, 27.16, "Because even the little wins deserve a big ahh! Enjoy Coca-Cola!"],
+                [30.0, 36.88, "Music makes everything better. Just like fruity, chewy, Mike and Ike original fruits."],
+                [36.88, 46.4, "Whether you're vibing with friends or looking for a little solo self-care, we got you with five fruity flavors to help you reset, relax, and recharge."],
+                [46.4, 57.4, "Grab a box of Mike and Ike original fruits and savor the flavor of your favorite chewy candy."],
+                [57.4, 59.8, "Mike and Ike, we got you!"],
+                // Show intro & Peak Car Q&A (60.00 - 102.00)
+                [60.0, 68.34, "Hey! Hello and welcome to a special holiday episode of this car pod. I'm Nick and I'm Kenan."],
+                [68.34, 77.6, "Today we're answering community questions. Next question from Domelight: have we reached peak car?"],
+                [77.6, 88.2, "Peak car was 2005 to 2010 when you had manual transmissions, V10s, V12s, and non-hybrids."],
+                [88.2, 97.4, "For enthusiasts, that peak car era is 20 years out, bottom of depreciation curves, right where we want to be."],
+                [97.4, 100.2, "Yeah, that's true. I agree. Yep. So it depends."],
+                [100.2, 102.1, "As with everything, it depends. Depends on what you determine as the peak."],
+                // Host Read #1 + #2 back-to-back: Perplexity Computer (102.1 - 152.0) + TrueCar (152.0 - 221.0)
+                [102.1, 105.3, "Every AI expert I follow swears by a different tool."],
+                [105.3, 108.4, "So every project starts with do I use this one or that one?"],
+                [108.4, 116.5, "Last month I went down a Rolls-Royce Phantom rabbit hole pulling market prices comparing model years figuring out what one actually costs to keep on the road."],
+                [116.5, 124.1, "One AI was better at research, another writing, and none of them finished a job. I spent more time picking tools than getting anywhere."],
+                [124.1, 130.7, "That's why I'm hooked on Perplexity Computer. Instead of being locked into one model, you get them all and it picks the right one for every step."],
+                [130.7, 134.4, "I just tell it what I need and it keeps going until the project's done. For a limited time only,"],
+                [134.4, 141.4, "our listeners can try Perplexity Computer for free. Head to PPLX.AI slash cars."],
+                [141.4, 148.6, "That's PPLX.AI slash cars to try computer today. Most AI tools are still answering questions"],
+                [148.6, 152.0, "while Perplexity Computer is completing full projects."],
+                [152.0, 156.9, "This episode of this car pod is brought to you by TrueCar, which is good timing because"],
+                [156.9, 162.5, "I'm about to go shopping for a Jeep Wrangler 392 to replace my convertible G-Wagon."],
+                [162.5, 172.9, "And before I buy it, I'll absolutely be using the curve on TrueCar. It's a real bell curve of what people actually paid for the exact same car near you."],
+                [172.9, 183.7, "Sticker price is marked, the peak is what most people paid, and TrueCar certified dealers give you private offers below what others paid."],
+                [183.7, 197.5, "TrueCar stacks your manufacturer, dealer, and TrueCar member incentives in one place. Eligible shoppers can save 10% or more on their next car."],
+                [197.5, 210.0, "Lock it in with a savings certificate in your Apple or Google wallet, show it, drive away. So that's TrueCar. The truth about what cars are worth."],
+                [210.0, 219.2, "Save time, save money, check TrueCar before you buy."],
+                [219.2, 221.0, "Link is in the show notes."],
+                // Episode Q&A (221.0 - 252.0)
+                [221.0, 229.0, "Here's a good question for Nick, who's very excited about getting his Gallardo Superleggera back today."],
+                [229.0, 239.0, "What level of weight savings should an automaker achieve to actually get props? Ten percent would be a big threshold."],
+                [239.0, 249.0, "Look at that Youabian Puma photo. It is objectively the ugliest car ever made. The guy who made it lost his mind."],
+                [249.0, 252.0, "People know nothing. They can't see anything there. There is no taste."],
+                // Host Read #3: Drive with Jim Farley podcast promo — NO URL, NO "subscribe" (252.0 - 298.5)
+                [252.0, 255.6, "God, if you've seen Ford versus Ferrari,"],
+                [255.6, 260.2, "you've seen Robert Nagel's work. He designed the race action for that movie and he just"],
+                [260.2, 265.4, "sat down with the guy who actually runs forward on the new season of drive with Jim Farley."],
+                [265.4, 269.2, "It's a podcast where Jim talks to some of his favorite people about what they drive"],
+                [269.2, 274.4, "and what drives them to succeed. Nagel gets into how they staged the chaotic Le Mans start"],
+                [274.4, 279.4, "plus the driving rig he invented that earned him an Academy Award. Formula Drift Champ"],
+                [279.4, 284.9, "Vaughn Gittin Jr. in this season two is on talking about the discipline of having fun."],
+                [284.9, 289.7, "I checked out a few episodes and at an hour and a half each, they're perfect for a drive."],
+                [289.7, 293.7, "Start with the Nagle one to listen to drive with Jim Farley search for drive with Jim"],
+                [293.7, 295.7, "Farley and your podcast app."],
+                [295.7, 298.5, "That's drive with Jim Farley."],
+                // Episode Q&A + false-positive Jim Farley banter + sign-off (298.5 - 348.0)
+                [298.5, 308.8, "Next question: if you were approached for a role as a consultant for a car manufacturer, would you consider it?"],
+                [308.8, 320.0, "I realized that door has closed for me. I have no desire of sitting in meetings trying to get cars approved."],
+                [320.0, 329.0, "My pick for the record, I would head up the SVT team at Ford. Mystichrome will become a standard color across the entire Ford lineup."],
+                [329.0, 336.5, "I've got ideas. Jim Farley, you're listening, I'm sure. Holler at Nick Roshan on Instagram."],
+                [336.5, 344.5, "We got anything else? What do you wish for from Santa this year? A long hug from Nick. Thanks everyone, see you next week!"],
+                [344.5, 354.5, "♪♪"],
+                // Post-roll DAI: Coca-Cola (354.5 - 380.6) + 3.0s trailing silence to 383.6
+                [354.5, 357.5, "Finish your essay a day early."],
+                [357.5, 360.5, "That deserves a..."],
+                [360.5, 363.5, "Finally folded that laundry."],
+                [363.5, 366.5, "Parallel parked on the first try."],
+                [366.5, 375.0, "No matter what you accomplished today, celebrate with an ice cold Coca-Cola, because even the little wins deserve a big ahh!"],
+                [375.0, 380.6, "Enjoy Coca-Cola!"],
+            ],
+            383.6
+        ),
+        expectedAds: [
+            {
+                label: "Pre-roll DAI (Coca-Cola + Mike & Ike)",
+                startSeconds: 0.0,
+                endSeconds: 59.8,
+                maxStartErrorSeconds: 2,
+                maxEndErrorSeconds: 4,
+            },
+            {
+                label: "Mid-roll Host Read #1+#2 (Perplexity Computer + TrueCar)",
+                startSeconds: 102.1,
+                endSeconds: 221.0,
+                maxStartErrorSeconds: 8, // 2-sentence generic AI teaser runs 102.1..108.4 before personal story
+                maxEndErrorSeconds: 4,
+                expectedSponsors: ["perplexity", "truecar"],
+            },
+            {
+                label: "Mid-roll Host Read #3 (Drive with Jim Farley)",
+                startSeconds: 252.0,
+                endSeconds: 298.5,
+                maxStartErrorSeconds: 6,
+                maxEndErrorSeconds: 4,
+                expectedSponsors: ["jim farley"],
+            },
+            {
+                label: "Post-roll DAI (Coca-Cola snapped to EOF)",
+                startSeconds: 354.5,
+                endSeconds: 383.6,
+                maxStartErrorSeconds: 11, // outro music bumper runs 344.5..354.5
+                maxEndErrorSeconds: 2,
+            },
+        ],
+        protectedSpans: [
+            { label: "Show intro & Peak Car Q&A", startSeconds: 62.0, endSeconds: 100.0 },
+            { label: "Lightweight & Puma Q&A", startSeconds: 222.0, endSeconds: 251.0 },
+            { label: "OEM consultant Q&A & Jim Farley joke", startSeconds: 300.0, endSeconds: 344.0 },
+        ],
+    },
+
+    {
+        name: "2. True Crime Narrative (Casefile: 3-sponsor stacked mid-roll pod — Monday.com + Ethos + Claude)",
+        podcastTitle: "Casefile True Crime",
+        episodeTitle: "Case 361: Investigation",
+        episodeDescription:
+            "A small French town investigation uncovers decades of secrets. Hosted on Acast. See acast.com/privacy for more information.",
+        transcription: buildTranscription([
+            // Case narration (0 - 34)
+            [0.0, 9.0, "On a quiet afternoon in September 2020, shoppers in Carpentras walked through the local supermarket aisles."],
+            [9.0, 18.0, "A female security agent employed by the supermarket was monitoring the CCTV system when she noticed something unusual."],
+            [18.0, 27.0, "Police arrived within ten minutes, seized the man's mobile phone, and opened a formal inquiry at the local station."],
+            [27.0, 34.0, "What investigators uncovered on the device would shock the entire community."],
+            // Stacked 3-sponsor mid-roll break: Bumper + Monday.com + Ethos + Claude (34 - 175)
+            [34.0, 44.0, "Case file will be back shortly."],
+            [44.0, 48.0, "Thank you for supporting us by listening to this episode's sponsors."],
+            [48.0, 55.0, "I need a small app. IT says three months."],
+            [55.0, 62.0, "With Monday.com, just describe the app you need and it's built on your team's data in minutes. No IT ticket."],
+            [62.0, 66.0, "Go to Monday.com, the AI work platform."],
+            [66.0, 75.5, "In today's world, planning ahead isn't always top of mind, but not having life insurance can leave families facing difficult financial uncertainty."],
+            [75.5, 86.0, "Life insurance is one way to help provide financial security and support when it's needed most. That's where Ethos comes in."],
+            [86.0, 96.0, "Ethos makes getting life insurance fast and easy, and it's 100% online. You can get a quote in seconds, apply in minutes, and even get same-day coverage."],
+            [96.0, 108.0, "There's no medical exam. Coverage options are flexible with up to $3 million available and some policies starting at around $30 a month."],
+            [108.0, 119.5, "Help protect your family with life insurance through Ethos. Get your instant free quote at Ethos.com. That's E-T-H-O-S.com."],
+            [119.5, 125.0, "Application times and rates may vary."],
+            [125.0, 134.0, "Right now, people are exploring some of the biggest open questions in science, health, and the natural world with Claude."],
+            [134.0, 144.0, "Claude is the AI for problem-solvers, and it works through the hard parts with you. So if there's a question you can't let go of, dig through it with Claude."],
+            [144.0, 158.0, "An astrophysicist at Anthropic worked with Claude to build the first complete map of the sky in ultraviolet light. Claude helped predict what's there."],
+            [158.0, 168.0, "For problems worth solving, get started with Claude at Claude.ai slash discover. That's Claude.ai slash discover."],
+            [168.0, 175.0, "Check out Claude Pro to go further."],
+            // Case narration resumes (176 - 216)
+            [176.0, 186.0, "Back at the Avignon courthouse, forensic technicians spent three weeks cataloging thousands of timestamped files."],
+            [186.0, 196.0, "Detective Laurent requested bank statements and telecom records from two national carriers to establish a timeline."],
+            [196.0, 206.0, "Witnesses recalled seeing the silver sedan parked near the pharmacy every Tuesday afternoon."],
+            [206.0, 216.0, "By November, prosecutors prepared a formal indictment that would draw international headlines."],
+        ]),
+        expectedAds: [
+            {
+                label: "Stacked mid-roll pod (Monday.com + Ethos + Claude)",
+                startSeconds: 34.0,
+                endSeconds: 175.0,
+                maxStartErrorSeconds: 15, // acceptable whether bumper at 34s or sponsor thank-you at 44s starts it
+                maxEndErrorSeconds: 4,
+            },
+        ],
+        protectedSpans: [
+            { label: "Opening case narration", startSeconds: 0.0, endSeconds: 33.0 },
+            { label: "Resumed courthouse narration", startSeconds: 177.0, endSeconds: 216.0 },
+        ],
+    },
+
+    {
+        name: "3. Pop Culture / Comedy (Good Noticings: pre-roll DAI + back-to-back podcast promos w/ opening hook & non-ad AI banter)",
+        podcastTitle: "Good Noticings",
+        episodeTitle: "Noticing Ben Affleck's AI Movies and the Best of the Year",
+        episodeDescription:
+            "Everybody is shaking things up with their final statements of the year. May your days be merry and bright!",
+        transcription: buildTranscription([
+            // Pre-roll DAI: Google Gemini (0 - 32.4)
+            [0.0, 4.5, "Support for the show comes from Google Gemini."],
+            [4.5, 13.6, "Right now you're listening to this podcast, but you could also be doing a daily check for new apartment listings in your budget and organizing your inbox."],
+            [13.6, 24.6, "How is it possible to do all these things at once by using tasks in Google Gemini? It does the busy work for you and the best part is it's free in the US."],
+            [24.6, 32.4, "Try the new Gemini agent for free."],
+            [32.4, 38.8, "♪♪"],
+            // Show intro & banter (38.8 - 80.0)
+            [38.8, 45.0, "You're noticing, Ashley. You're noticing, Claire. This is Good Noticings."],
+            [45.0, 56.0, "Happy New Year! This is our farewell-to-the-year episode. We'll be back January 13th after taking two weeks off."],
+            [56.0, 68.0, "My biggest pop culture takeaway of the year is that audiences are completely exhausted by algorithmic nostalgia reboots."],
+            [68.0, 80.0, "Anyway, that's my pop culture reminder before we get into our final segment."],
+            // Back-to-back external podcast cross-promos (80.0 - 171.0)
+            // Ad A: Best of Luck with Kyla Scanlon (opening hook at 80.0 - 121.0, NO URL!)
+            [80.0, 82.5, "Is it you or is it the economy?"],
+            [82.5, 89.2, "You've sent the applications, nothing. At some point, you start to wonder what's broken. You or the job market?"],
+            [89.2, 97.2, "I'm Kyla Scanlon, economic educator and host of Best of Luck, a new interview show about how to plan a career in this uncertain economy."],
+            [97.2, 109.4, "Every episode starts with a question like is it you or the economy, or is a college degree worth it, and how do we take care of ourselves at work?"],
+            [109.4, 117.1, "I've felt so inspired by these conversations already. I hope you check them out."],
+            [117.1, 121.0, "Follow Best of Luck with Kyla Scanlon wherever you get your podcasts."],
+            // Ad B: Net Worth and Chill (121.0 - 171.0)
+            [121.0, 129.4, "Is it wrong to charge your own mom rent? What if she moved in for one month, stayed for six, and never paid the $400 you asked for?"],
+            [129.4, 139.5, "On this episode of Net Worth and Chill, I'm back with a holiday edition of Am I the Financial A-hole and you guys did not hold back."],
+            [139.5, 155.0, "I'm handing out honest verdicts and real advice on setting boundaries, saying the number out loud, and showing up for your people without going broke."],
+            [155.0, 163.0, "Listen to Net Worth and Chill wherever you get your podcasts or watch the full episode at youtube.com slash your rich BFF."],
+            [163.0, 171.0, "Subscribe today wherever you listen to podcasts."],
+            // Episode content resumes — SNL & AI discussion (171.0 - 210.0)
+            [171.0, 180.5, "So this week on Saturday Night Live, Timothee Chalamet started to take a bow, stopped halfway down, and said hold on I have something to say."],
+            [180.5, 194.0, "And what he said was the people who are experts on this artificial intelligence stuff are saying we need guardrails, and honestly I have no clue what I'm talking about."],
+            [194.0, 210.0, "It was weirdly funny because every movie studio is talking about AI tools right now and actors are still figuring out how to respond."],
+        ]),
+        expectedAds: [
+            {
+                label: "Pre-roll DAI (Google Gemini)",
+                startSeconds: 0.0,
+                endSeconds: 32.4,
+                maxStartErrorSeconds: 2,
+                maxEndErrorSeconds: 7, // music bumper runs 32.4..38.8
+            },
+            {
+                label: "Mid-roll back-to-back podcast promos (Kyla Scanlon + Net Worth and Chill)",
+                startSeconds: 80.0,
+                endSeconds: 171.0,
+                maxStartErrorSeconds: 10, // opening rhetorical question runs 80.0..89.2 before host intro
+                maxEndErrorSeconds: 4,
+            },
+        ],
+        protectedSpans: [
+            { label: "Show intro & pop culture banter", startSeconds: 40.0, endSeconds: 79.0 },
+            { label: "SNL & AI discussion", startSeconds: 172.0, endSeconds: 210.0 },
+        ],
+    },
+
+    {
+        name: "4. Independent True Crime (10 to Life: pre-roll DAI + Patreon host read w/ trailing URL line + editorial outreach trap)",
+        podcastTitle: "10 to Life",
+        episodeTitle: "68: A Tragic Abduction | Leah Croucher",
+        episodeDescription: "Examining the mysterious disappearance of Leah Croucher in Milton Keynes.",
+        transcription: buildTranscription([
+            // Pre-roll DAI: Meta (0 - 29.5)
+            [0.0, 5.6, "I've grown up here my whole life and I've seen a lot of people move away looking for work, including my son."],
+            [5.6, 14.9, "That's Tim, owner of a Richland Parish food truck. Across Louisiana, Meta's investment has ignited $1.6 billion of growth for businesses like Tim's."],
+            [14.9, 24.9, "We started this business simply because Meta was coming. I've seen people coming back home and that's been really encouraging."],
+            [24.9, 29.5, "The future is for everyone. Learn more at meta.com slash building Louisiana."],
+            // Case intro (30.0 - 62.0)
+            [30.0, 42.0, "To miss someone and not know why they're not there is inexplicable. Have you seen Leah because she's not been at work today?"],
+            [42.0, 55.0, "I'm Annie Elise and today we are reopening the case of Leah Croucher. Let's jump right in."],
+            // Host-read Patreon spot (55.0 - 115.0)
+            [55.0, 67.0, "The holidays are in full swing and I am making December extra special for you inside the True Crime Club."],
+            [67.0, 79.0, "Starting December 1st, we will be unlocking a new surprise every single day for 25 days of gifts, giveaway opportunities, and fun surprises for our members."],
+            [79.0, 91.0, "So make sure you're an active member at the True Crime Club tier or higher so you don't miss out on holiday fun, free things, and giveaways."],
+            [91.0, 106.0, "As members, you also have access to all of our episodes completely ad-free, merch discounts, giveaways, and so much more."],
+            [106.0, 111.0, "Thank you for all of your support. Go check it out at patreon.com."],
+            [111.0, 115.0, "Slash Annie Elise, 25 days of giveaways."],
+            // Case narration + editorial tip email outreach trap (115.0 - 175.0)
+            [115.0, 129.0, "Leah Croucher was born on August 14th, 1999 to her parents John and Claire Croucher in Milton Keynes."],
+            [129.0, 143.0, "She was described by friends as quiet, reliable, and deeply dedicated to her family and her martial arts training."],
+            [143.0, 160.0, "If you have a case suggestion or want to share a local story we should cover, send us an email at tips at tentolifepod.com and our research team will read it."],
+            [160.0, 175.0, "On the morning of February 15th, 2019, Leah left her family home at 8:15 AM to walk two miles to work."],
+        ]),
+        expectedAds: [
+            {
+                label: "Pre-roll DAI (Meta)",
+                startSeconds: 0.0,
+                endSeconds: 29.5,
+                maxStartErrorSeconds: 2,
+                maxEndErrorSeconds: 4,
+            },
+            {
+                label: "Host-read Patreon promo (including trailing /AnnieElise line)",
+                startSeconds: 55.0,
+                endSeconds: 115.0,
+                maxStartErrorSeconds: 5,
+                maxEndErrorSeconds: 2,
+            },
+        ],
+        protectedSpans: [
+            { label: "Case intro", startSeconds: 30.5, endSeconds: 54.0 },
+            { label: "Case narration + editorial email outreach", startSeconds: 116.0, endSeconds: 175.0 },
+        ],
+    },
+
+    {
+        name: "5. Reality TV Recap (RHAP: stacked pre-roll DAI + stacked mid-roll Meta/Kia/Quince without bleeding into trivia)",
+        podcastTitle: "Rob Has a Podcast | Survivor, Traitors & Reality TV - RHAP",
+        episodeTitle: "Survivors Play The Weakest Link",
+        episodeDescription:
+            "Rob Cesternino hosts a special edition of The Weakest Link with Survivor contestants.",
+        transcription: buildTranscription([
+            // Pre-roll stacked DAI: Meta + ChatGPT (0 - 60)
+            [0.0, 8.0, "A message to our peers, TikTok and YouTube. Join Meta's new industry standards to empower parents and support teens."],
+            [8.0, 22.0, "Including a two-hour daily limit, app access off at night by default, and new parental supervision controls."],
+            [22.0, 29.0, "We urge you to adopt Meta's new industry youth standards. Learn more at meta.com slash teen safety."],
+            [30.0, 38.0, "I'm Dylan and today, Chatch EPT got me excited to wait in line. I wanted to step up my gift giving this year."],
+            [38.0, 50.0, "It asked me who I'm getting gifts for and my budget, and it even pointed me to a local artist who sells stained glass."],
+            [50.0, 60.0, "Find something that means everything with Chatch EPT. Try it today at ChatGPT.com."],
+            // Trivia show banter (60 - 94)
+            [60.0, 72.0, "Welcome back to Rob Has a Podcast! Tonight our Survivor alumni are playing The Weakest Link for bragging rights."],
+            [72.0, 84.0, "Round one is in the books. Did anybody actually play Nintendo DS growing up?"],
+            [84.0, 94.0, "I have a vague recollection of seeing kids huddled around two screens, though I was more of a Game Boy Color guy."],
+            // Mid-roll stacked DAI (Meta + Kia dealer CTA) + Host read (Quince) (94 - 220)
+            [94.0, 102.0, "I've grown up here my whole life and I've seen a lot of people move away looking for work, including my son."],
+            [102.0, 114.0, "This is Tim, owner of a Richland Parish food truck. Across Louisiana, Meta's investment has ignited $1.6 billion of growth."],
+            [114.0, 123.0, "The future is for everyone. Learn more at meta.com slash building Louisiana."],
+            [123.0, 134.0, "Whoever said fork in the road must have been hungry for the Kia Sorento and Sorento Turbo Hybrid with three-row seating and a 10-year 100,000 mile warranty."],
+            [134.0, 146.0, "With a capable Sorento and Sorento Turbo Hybrid, every way forward is the right way. Visit your local Kia dealer today. Kia, movement that inspires."],
+            [146.0, 152.0, "Call 800-333-4KIA for details. Drive safely. See retailer for warranty details."],
+            [152.0, 161.0, "Winter is coming. Remember Game of Thrones? Well, I hope your year is having a better ending than Game of Thrones."],
+            [161.0, 173.0, "I'm here to talk about why I love Quince high quality staples that hold up when it counts. Their 100% Mongolian cashmere sweaters start at just $60."],
+            [173.0, 190.0, "Everything is priced 50 to 80% less than similar brands because they work directly with top factories and cut out the middlemen."],
+            [190.0, 206.0, "Download the Quince app for app exclusive offers or go to quince.com. Get free shipping on your order and 365 day returns."],
+            [206.0, 220.0, "And when Quince asks where you heard about them, let them know it's Rob Has a Podcast, one of the best ways to support the show."],
+            // Trivia show resumes (220 - 262)
+            [220.0, 231.0, "Despite what everybody likes to say about me, I can take accountability, so I voted for myself in that round."],
+            [231.0, 244.0, "Okay, what about Gangnam Style? You're too young for that. Owen, I did vote for you too, and the confidence with which you said China was unforgettable."],
+            [244.0, 262.0, "One thing I learned from Survivor is if somebody tells you to vote for them, you vote for them!"],
+        ]),
+        expectedAds: [
+            {
+                label: "Pre-roll stacked DAI (Meta + ChatGPT)",
+                startSeconds: 0.0,
+                endSeconds: 60.0,
+                maxStartErrorSeconds: 2,
+                maxEndErrorSeconds: 4,
+            },
+            {
+                label: "Mid-roll stacked pod (Meta + Kia + Quince)",
+                startSeconds: 94.0,
+                endSeconds: 220.0,
+                maxStartErrorSeconds: 5,
+                maxEndErrorSeconds: 4,
+            },
+        ],
+        protectedSpans: [
+            { label: "Trivia banter before mid-roll", startSeconds: 61.0, endSeconds: 93.0 },
+            { label: "Trivia banter after mid-roll", startSeconds: 221.0, endSeconds: 262.0 },
+        ],
+    },
+
+    {
+        name: "6. Ad-Free Policy / Economics Talk (Words & Numbers: strict ZERO false-positive control)",
+        podcastTitle: "Words & Numbers",
+        episodeTitle: "Episode 537: Unionize This",
+        episodeDescription:
+            "Ant and James sit down to discuss AI identity theft, Amazon, unions, and workplace stress. 00:00 Introduction 00:15 Using AI to Fight Identity Theft",
+        transcription: buildTranscription([
+            [0.0, 6.2, "Next on Words and Numbers, union hijinks with a union boss. Hi, I'm James, and I'm Antony."],
+            [6.2, 15.0, "And this is Words and Numbers. It's been an exciting week in economics and tech news."],
+            [15.0, 32.0, "A researcher has created 600 million fake identities using AI and flooded the black market with them, destroying the value of stolen personal data."],
+            [32.0, 50.0, "To the bad guys, it's like that asteroid made out of diamonds — flooding the market completely crashes the price of stolen records."],
+            [50.0, 70.0, "Meanwhile, New York City is trying to tell Amazon how to run its warehouse delivery logistics, and Amazon already operates on razor-thin retail margins."],
+            [70.0, 90.0, "When politicians impose uniform mandates on companies like Apple, Google, or local small businesses, consumers usually end up paying higher prices."],
+            [90.0, 112.0, "I've been reading a great economics book on labor markets and unionization trends since the 1950s, and the numbers really surprise people."],
+            [112.0, 132.0, "We might want to have a psychiatrist on the show someday to talk about workplace stress and how people handle job uncertainty."],
+            [132.0, 152.0, "In the meantime, everybody's carrying a cross you can't see. Give them a moment of grace and be kind to each other. It's the right thing to do."],
+            [152.0, 162.0, "Thanks for listening to Words and Numbers. See you next week, Ant. See you next week, James."],
+        ]),
+        expectedAds: [],
+        protectedSpans: [
+            { label: "Entire ad-free episode", startSeconds: 0.0, endSeconds: 162.0 },
+        ],
+    },
+];
+
+describe("Ad extraction E2E across podcast genres (live Bedrock)", () => {
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+
+    afterAll(() => {
+        console.log(
+            `\n[Ad Extraction E2E Summary] Total tokens across ${SCENARIOS.length} scenarios: input=${totalInputTokens}, output=${totalOutputTokens}`
+        );
+    });
+
+    it.each(SCENARIOS)(
+        "$name",
+        async (scenario) => {
+            const result = await extractAdIntervals(scenario.transcription, {
+                podcastTitle: scenario.podcastTitle,
+                episodeTitle: scenario.episodeTitle,
+                episodeDescription: scenario.episodeDescription,
+            });
+
+            totalInputTokens += result.usage.inputTokens;
+            totalOutputTokens += result.usage.outputTokens;
+
+            console.log(
+                `\n[${scenario.name}]\n  Extracted (${result.ad_intervals.length}):`,
+                result.ad_intervals.map(
+                    (i) =>
+                        `${i.adType} [${i.startSeconds.toFixed(1)}-${i.endSeconds.toFixed(1)}] sponsor="${i.sponsor ?? ""}" (${i.confidence})`
+                )
+            );
+
+            // 1. Strict zero-ad check for ad-free scenarios
+            if (scenario.expectedAds.length === 0) {
+                expect(result.ad_intervals).toEqual([]);
+                return;
+            }
+
+            // 2. Recall + boundary accuracy for every expected ad block
+            for (const expected of scenario.expectedAds) {
+                const covering = findCoveringIntervals(result.ad_intervals, expected);
+                expect({
+                    ad: expected.label,
+                    foundCount: covering.length,
+                    extracted: result.ad_intervals,
+                }).toMatchObject({
+                    ad: expected.label,
+                    foundCount: expect.any(Number),
+                });
+                expect(covering.length).toBeGreaterThan(0);
+
+                const actualStart = Math.min(...covering.map((c) => c.startSeconds));
+                const actualEnd = Math.max(...covering.map((c) => c.endSeconds));
+
+                const startErr = Math.abs(actualStart - expected.startSeconds);
+                const endErr = Math.abs(actualEnd - expected.endSeconds);
+
+                expect({
+                    ad: expected.label,
+                    actualStart,
+                    expectedStart: expected.startSeconds,
+                    startErr,
+                }).toMatchObject({
+                    startErr: expect.any(Number),
+                });
+                expect(startErr).toBeLessThanOrEqual(expected.maxStartErrorSeconds ?? 5);
+                expect(endErr).toBeLessThanOrEqual(expected.maxEndErrorSeconds ?? 5);
+
+                if (expected.expectedSponsors && expected.expectedSponsors.length > 0) {
+                    const combinedSponsorText = covering
+                        .map((c) => `${c.sponsor ?? ""} ${c.reason ?? ""}`.toLowerCase())
+                        .join(" ");
+                    for (const sponsorSubstr of expected.expectedSponsors) {
+                        expect(combinedSponsorText).toContain(sponsorSubstr.toLowerCase());
+                    }
+                }
+            }
+
+            // 3. Precision: zero false-positive overlap with protected non-ad spans (> 2s)
+            for (const span of scenario.protectedSpans) {
+                for (const interval of result.ad_intervals) {
+                    const overlap = overlapSeconds(
+                        interval.startSeconds,
+                        interval.endSeconds,
+                        span.startSeconds,
+                        span.endSeconds
+                    );
+                    expect({
+                        protectedSpan: span.label,
+                        interval: `${interval.startSeconds}-${interval.endSeconds} (${interval.sponsor ?? interval.adType})`,
+                        overlapSeconds: overlap,
+                    }).toMatchObject({
+                        overlapSeconds: expect.any(Number),
+                    });
+                    expect(overlap).toBeLessThanOrEqual(2.0);
+                }
+            }
+        },
+        60_000
+    );
+});

@@ -6,7 +6,9 @@
   "license": "MIT",
   "scripts": {
     "test": "jest --coverage",
-    "test:e2e:feeds": "jest --runInBand --testMatch='**/__e2e__/**/*.e2e.ts'",
+    "test:e2e": "jest --runInBand --testMatch='**/__e2e__/**/*.e2e.ts'",
+    "test:e2e:feeds": "jest --runInBand --testMatch='**/__e2e__/liveFeeds.e2e.ts'",
+    "test:e2e:ads": "jest --runInBand --testMatch='**/__e2e__/adExtraction.e2e.ts'",
     "publish": "bash ./build-all.sh",
     "deploy": "sls deploy"
   },
