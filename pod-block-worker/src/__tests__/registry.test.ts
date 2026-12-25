@@ -174,4 +174,42 @@ describe("registry RSS parser", () => {
         expect(feed.title.length).toBeLessThan(200);
         expect(feed.episodes.map((e) => e.raw_guid)).toEqual(["g-good"]);
     });
+
+    it("parses large feeds with more than 500 standard XML entities while still capping custom entity amplification", () => {
+        const itemsXml = Array.from({ length: 150 }, (_, idx) => `
+    <item>
+      <title>Episode ${idx + 1}: Cars &amp; Coffee &amp; More</title>
+      <guid>ep-${idx + 1}</guid>
+      <description>Links &amp; notes &amp; sponsors &amp; chapters for episode ${idx + 1}</description>
+      <enclosure url="https://cdn.example.com/ep-${idx + 1}.mp3?a=1&amp;b=2" type="audio/mpeg" />
+    </item>`).join("");
+
+        const largeFeedXml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>Show &amp; Friends</title>
+    ${itemsXml}
+  </channel>
+</rss>`;
+
+        const feed = parseRssFeedXml(largeFeedXml, "https://example.com/large.xml", 15);
+        expect(feed.title).toBe("Show & Friends");
+        expect(feed.episodes).toHaveLength(15);
+        expect(feed.episodes[0].title).toBe("Episode 1: Cars & Coffee & More");
+        expect(feed.episodes[0].mp3_rss_link).toBe("https://cdn.example.com/ep-1.mp3?a=1&b=2");
+
+        const bombXml = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE rss [
+  <!ENTITY big "${"A".repeat(1500)}">
+]>
+<rss version="2.0">
+  <channel>
+    <title>${"&big;".repeat(60)}</title>
+  </channel>
+</rss>`;
+
+        expect(() => parseRssFeedXml(bombXml, "https://example.com/bomb.xml", 10)).toThrow(
+            /Expanded content length limit exceeded/i
+        );
+    });
 });
