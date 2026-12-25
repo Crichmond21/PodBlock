@@ -180,7 +180,11 @@ export function parseRssFeedXml(
         processEntities: {
             enabled: true,
             maxEntityCount: 50,
-            maxTotalExpansions: 500,
+            // Omit maxTotalExpansions: fast-xml-parser applies it to built-in XML
+            // entities (&amp;, &lt;, etc.) too, which breaks large podcast feeds
+            // with hundreds of episodes. Amplification is still capped by
+            // maxExpandedLength (which only counts net growth) plus maxEntityCount
+            // and maxEntitySize.
             maxExpandedLength: 50000,
             maxEntitySize: 2000,
         },
