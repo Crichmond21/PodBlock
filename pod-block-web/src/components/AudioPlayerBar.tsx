@@ -1,5 +1,5 @@
 import { TouchEvent, useCallback, useEffect, useRef, useState } from "react";
-import { getEpisodeAudio } from "../api/client";
+import { getEpisodeAudio, getEpisodeDetail } from "../api/client";
 import { AudioVariant, PlayerTrack } from "../types";
 import { formatDuration } from "../utils/format";
 import {
@@ -8,6 +8,11 @@ import {
   savePlaybackPosition,
   setStoredPlaybackSpeed,
 } from "../utils/storage";
+import {
+  EpisodeTimeline,
+  hasTimelineData,
+  mapPlaybackPosition,
+} from "../utils/timeline";
 
 interface AudioPlayerBarProps {
   track: PlayerTrack | null;
@@ -25,6 +30,26 @@ interface CachedAudioUrl {
   url: string;
   fetchedAt: number;
   expiresInMs: number;
+  durationSeconds: number | null;
+}
+
+interface PendingSeek {
+  seconds: number;
+  isExactSeek: boolean;
+}
+
+interface VariantSwitchOrigin {
+  episode_id: string;
+  variant: AudioVariant;
+  seconds: number;
+}
+
+interface LoadAudioOptions {
+  forceRefresh?: boolean;
+  resumeAt?: number;
+  isExactSeek?: boolean;
+  autoPlay?: boolean;
+  mapFrom?: { variant: AudioVariant; seconds: number };
 }
 
 const SPEEDS = [1, 1.25, 1.5, 1.75, 2] as const;
@@ -86,13 +111,21 @@ export function AudioPlayerBar({
 }: AudioPlayerBarProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const urlCacheRef = useRef<Map<string, CachedAudioUrl>>(new Map());
-  const pendingResumeTimeRef = useRef<number | null>(null);
+  const timelineCacheRef = useRef<Map<string, EpisodeTimeline>>(new Map());
+  const pendingResumeTimeRef = useRef<PendingSeek | null>(null);
+  const pendingSwitchOriginRef = useRef<VariantSwitchOrigin | null>(null);
   const lastSavedSecRef = useRef<number>(-1);
   const errorRetriedKeyRef = useRef<string | null>(null);
-  const loadedKeyRef = useRef<string | null>(null);
+  const loadedTrackRef = useRef<{
+    episode_id: string;
+    variant: AudioVariant;
+  } | null>(null);
+  const activeAudioKeyRef = useRef<string | null>(null);
+  const loadGenRef = useRef<number>(0);
   const lastHandledSeekSeqRef = useRef<number>(0);
   const lastMediaPosSecRef = useRef<number>(-1);
-  const isPlayingRef = useRef(false);
+  const currentTimeRef = useRef<number>(0);
+  const wantPlayRef = useRef(false);
   const dragStartRef = useRef<{ y: number; time: number } | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
@@ -105,35 +138,134 @@ export function AudioPlayerBar({
 
   const speed = SPEEDS[speedIndex];
 
-  const fetchFreshAudioUrl = useCallback(async (target: PlayerTrack) => {
-    const key = trackCacheKey(target);
-    try {
-      const res = await getEpisodeAudio(target.episode_id, target.variant);
-      const entry: CachedAudioUrl = {
-        cacheKey: key,
-        url: res.url,
-        fetchedAt: Date.now(),
-        expiresInMs:
-          res.expires_in > 0
-            ? Math.max(res.expires_in * 1000, 60_000)
-            : MAX_URL_AGE_MS,
-      };
-      urlCacheRef.current.set(key, entry);
-      return entry;
-    } catch (err) {
-      if (target.variant === "original" && target.mp3_rss_link) {
-        const fallbackEntry: CachedAudioUrl = {
-          cacheKey: key,
-          url: target.mp3_rss_link,
-          fetchedAt: Date.now(),
-          expiresInMs: MAX_URL_AGE_MS,
-        };
-        urlCacheRef.current.set(key, fallbackEntry);
-        return fallbackEntry;
-      }
-      throw err;
+  const getEffectiveTime = useCallback((key: string): number => {
+    if (pendingResumeTimeRef.current !== null) {
+      return pendingResumeTimeRef.current.seconds;
     }
+    const audio = audioRef.current;
+    if (audio && activeAudioKeyRef.current === key && audio.readyState >= 1) {
+      return audio.currentTime;
+    }
+    return currentTimeRef.current;
   }, []);
+
+  const cacheEpisodeTimeline = useCallback(
+    (episodeId: string, incoming: EpisodeTimeline) => {
+      const existing = timelineCacheRef.current.get(episodeId);
+      const next: EpisodeTimeline = {
+        keptSegments:
+          incoming.keptSegments && incoming.keptSegments.length > 0
+            ? incoming.keptSegments
+            : (existing?.keptSegments ?? incoming.keptSegments ?? null),
+        adIntervals: Array.isArray(incoming.adIntervals)
+          ? incoming.adIntervals
+          : (existing?.adIntervals ?? null),
+      };
+      if (hasTimelineData(next)) {
+        timelineCacheRef.current.set(episodeId, next);
+      }
+    },
+    []
+  );
+
+  const resolveEpisodeTimeline = useCallback(
+    async (episodeId: string): Promise<EpisodeTimeline | null> => {
+      const cached = timelineCacheRef.current.get(episodeId);
+      if (cached) {
+        return cached;
+      }
+      try {
+        const detail = await getEpisodeDetail(episodeId);
+        cacheEpisodeTimeline(episodeId, {
+          keptSegments: detail.kept_audio_segments ?? null,
+          adIntervals: detail.ad_intervals ?? null,
+        });
+        return timelineCacheRef.current.get(episodeId) ?? null;
+      } catch {
+        return null;
+      }
+    },
+    [cacheEpisodeTimeline]
+  );
+
+  const applyPendingSeek = useCallback(
+    (audio: HTMLAudioElement, target: PlayerTrack): boolean => {
+      if (pendingResumeTimeRef.current === null || audio.readyState < 1) {
+        return false;
+      }
+      const { seconds: targetTime, isExactSeek } = pendingResumeTimeRef.current;
+      pendingResumeTimeRef.current = null;
+      pendingSwitchOriginRef.current = null;
+
+      if (isExactSeek) {
+        const maxSeek =
+          Number.isFinite(audio.duration) && audio.duration > 0
+            ? Math.max(0, audio.duration - 0.1)
+            : targetTime;
+        const clamped = Math.max(0, Math.min(targetTime, maxSeek));
+        audio.currentTime = clamped;
+        currentTimeRef.current = clamped;
+        setCurrentTime(clamped);
+        savePlaybackPosition(target.episode_id, clamped, target.variant);
+        return true;
+      }
+
+      if (
+        !Number.isFinite(audio.duration) ||
+        targetTime < audio.duration - 2
+      ) {
+        audio.currentTime = targetTime;
+        currentTimeRef.current = targetTime;
+        setCurrentTime(targetTime);
+        return true;
+      }
+
+      return false;
+    },
+    []
+  );
+
+  const fetchFreshAudioUrl = useCallback(
+    async (target: PlayerTrack) => {
+      const key = trackCacheKey(target);
+      try {
+        const res = await getEpisodeAudio(target.episode_id, target.variant);
+        cacheEpisodeTimeline(target.episode_id, {
+          keptSegments: res.kept_audio_segments ?? null,
+          adIntervals: res.ad_intervals ?? null,
+        });
+        const entry: CachedAudioUrl = {
+          cacheKey: key,
+          url: res.url,
+          fetchedAt: Date.now(),
+          expiresInMs:
+            res.expires_in > 0
+              ? Math.max(res.expires_in * 1000, 60_000)
+              : MAX_URL_AGE_MS,
+          durationSeconds:
+            typeof res.duration_seconds === "number" && res.duration_seconds > 0
+              ? res.duration_seconds
+              : null,
+        };
+        urlCacheRef.current.set(key, entry);
+        return entry;
+      } catch (err) {
+        if (target.variant === "original" && target.mp3_rss_link) {
+          const fallbackEntry: CachedAudioUrl = {
+            cacheKey: key,
+            url: target.mp3_rss_link,
+            fetchedAt: Date.now(),
+            expiresInMs: MAX_URL_AGE_MS,
+            durationSeconds: null,
+          };
+          urlCacheRef.current.set(key, fallbackEntry);
+          return fallbackEntry;
+        }
+        throw err;
+      }
+    },
+    [cacheEpisodeTimeline]
+  );
 
   const isCachedUrlStale = useCallback((cached: CachedAudioUrl | undefined) => {
     if (!cached) return true;
@@ -144,57 +276,120 @@ export function AudioPlayerBar({
   }, []);
 
   const loadAndPlayEpisode = useCallback(
-    async (
-      target: PlayerTrack,
-      forceRefresh = false,
-      resumeAt?: number,
-      autoPlay = true
-    ) => {
+    async (target: PlayerTrack, options: LoadAudioOptions = {}) => {
       const audio = audioRef.current;
       if (!audio) return;
 
+      const {
+        forceRefresh = false,
+        resumeAt,
+        isExactSeek: requestedExactSeek,
+        autoPlay = true,
+        mapFrom,
+      } = options;
+
+      const gen = ++loadGenRef.current;
       const key = trackCacheKey(target);
+      wantPlayRef.current = autoPlay;
       setLoadingAudio(autoPlay);
       setError(null);
+
+      // Update displayed time immediately if timeline is already cached
+      if (mapFrom) {
+        const cachedTimeline = timelineCacheRef.current.get(target.episode_id);
+        if (cachedTimeline) {
+          const optimisticSec = mapPlaybackPosition(
+            mapFrom.seconds,
+            mapFrom.variant,
+            target.variant,
+            cachedTimeline
+          );
+          currentTimeRef.current = optimisticSec;
+          setCurrentTime(optimisticSec);
+        }
+      }
 
       try {
         let cached = urlCacheRef.current.get(key);
         if (forceRefresh || isCachedUrlStale(cached)) {
           cached = await fetchFreshAudioUrl(target);
+          if (loadGenRef.current !== gen) return;
         }
 
-        const startSec =
-          resumeAt !== undefined
-            ? resumeAt
-            : getSavedPlaybackPosition(target.episode_id, target.variant);
+        if (cached!.durationSeconds && target.duration_seconds == null) {
+          setDuration(cached!.durationSeconds);
+        }
 
-        pendingResumeTimeRef.current = startSec > 0 ? startSec : null;
+        let startSec: number;
+        let isExactSeek: boolean;
+        if (mapFrom) {
+          const timeline =
+            timelineCacheRef.current.get(target.episode_id) ??
+            (await resolveEpisodeTimeline(target.episode_id));
+          if (loadGenRef.current !== gen) return;
+          startSec = mapPlaybackPosition(
+            mapFrom.seconds,
+            mapFrom.variant,
+            target.variant,
+            timeline
+          );
+          isExactSeek = true;
+          currentTimeRef.current = startSec;
+          setCurrentTime(startSec);
+          savePlaybackPosition(target.episode_id, startSec, target.variant);
+        } else if (resumeAt !== undefined) {
+          startSec = Math.max(0, resumeAt);
+          isExactSeek = requestedExactSeek ?? true;
+        } else {
+          startSec = getSavedPlaybackPosition(target.episode_id, target.variant);
+          isExactSeek = false;
+        }
+
+        pendingResumeTimeRef.current =
+          isExactSeek || startSec > 0
+            ? { seconds: startSec, isExactSeek }
+            : null;
+        activeAudioKeyRef.current = key;
+
         if (audio.src !== cached!.url) {
           audio.src = cached!.url;
           audio.load();
-        } else if (pendingResumeTimeRef.current !== null) {
-          audio.currentTime = pendingResumeTimeRef.current;
-          setCurrentTime(pendingResumeTimeRef.current);
-          pendingResumeTimeRef.current = null;
+        } else if (audio.readyState >= 1) {
+          applyPendingSeek(audio, target);
         }
 
         audio.playbackRate = speed;
         if (autoPlay) {
           await audio.play();
+          if (loadGenRef.current !== gen) return;
+          if (pendingResumeTimeRef.current !== null && audio.readyState >= 1) {
+            applyPendingSeek(audio, target);
+          }
         }
       } catch (err) {
+        if (loadGenRef.current !== gen) return;
         if (autoPlay) {
           setError(
             err instanceof Error ? err.message : "Could not load episode audio."
           );
+          wantPlayRef.current = false;
           setIsPlaying(false);
           onPlayingChange(false);
         }
       } finally {
-        setLoadingAudio(false);
+        if (loadGenRef.current === gen) {
+          setLoadingAudio(false);
+        }
       }
     },
-    [fetchFreshAudioUrl, isCachedUrlStale, onPlayingChange, speed]
+    [
+      applyPendingSeek,
+      fetchFreshAudioUrl,
+      isCachedUrlStale,
+      onPlayingChange,
+      resolveEpisodeTimeline,
+      speed,
+    ]
   );
 
   const togglePlayPause = useCallback(async () => {
@@ -202,37 +397,75 @@ export function AudioPlayerBar({
     if (!audio || !track) return;
 
     if (!audio.paused) {
+      wantPlayRef.current = false;
       audio.pause();
       return;
     }
 
-    const cached = urlCacheRef.current.get(trackCacheKey(track));
-    if (!audio.src || isCachedUrlStale(cached)) {
-      await loadAndPlayEpisode(
-        track,
-        true,
-        audio.currentTime || currentTime,
-        true
-      );
+    const key = trackCacheKey(track);
+    const cached = urlCacheRef.current.get(key);
+    const pendingOrigin =
+      pendingSwitchOriginRef.current?.episode_id === track.episode_id &&
+      pendingResumeTimeRef.current === null
+        ? pendingSwitchOriginRef.current
+        : null;
+    const resumeAt = getEffectiveTime(key);
+    const isExactSeek = pendingResumeTimeRef.current?.isExactSeek ?? false;
+
+    if (pendingOrigin) {
+      await loadAndPlayEpisode(track, {
+        forceRefresh: isCachedUrlStale(cached),
+        mapFrom: {
+          variant: pendingOrigin.variant,
+          seconds: pendingOrigin.seconds,
+        },
+        autoPlay: true,
+      });
+      return;
+    }
+
+    if (!audio.src || activeAudioKeyRef.current !== key || isCachedUrlStale(cached)) {
+      await loadAndPlayEpisode(track, {
+        forceRefresh: true,
+        resumeAt,
+        isExactSeek,
+        autoPlay: true,
+      });
       return;
     }
 
     try {
+      wantPlayRef.current = true;
       audio.playbackRate = speed;
+      if (pendingResumeTimeRef.current !== null && audio.readyState >= 1) {
+        applyPendingSeek(audio, track);
+      }
       await audio.play();
     } catch {
-      await loadAndPlayEpisode(
-        track,
-        true,
-        audio.currentTime || currentTime,
-        true
-      );
+      await loadAndPlayEpisode(track, {
+        forceRefresh: true,
+        resumeAt,
+        isExactSeek,
+        autoPlay: true,
+      });
     }
-  }, [currentTime, isCachedUrlStale, loadAndPlayEpisode, speed, track]);
+  }, [
+    applyPendingSeek,
+    getEffectiveTime,
+    isCachedUrlStale,
+    loadAndPlayEpisode,
+    speed,
+    track,
+  ]);
 
   useEffect(() => {
     if (!track) {
-      loadedKeyRef.current = null;
+      loadGenRef.current += 1;
+      loadedTrackRef.current = null;
+      activeAudioKeyRef.current = null;
+      pendingResumeTimeRef.current = null;
+      pendingSwitchOriginRef.current = null;
+      wantPlayRef.current = false;
       onExpandedChange(false);
       return;
     }
@@ -245,18 +478,31 @@ export function AudioPlayerBar({
       lastHandledSeekSeqRef.current = seekRequest.seq;
     }
 
-    if (loadedKeyRef.current === key) {
+    const prevLoaded = loadedTrackRef.current;
+    if (
+      prevLoaded &&
+      prevLoaded.episode_id === track.episode_id &&
+      prevLoaded.variant === track.variant
+    ) {
       if (requestedSeekSec !== undefined) {
+        pendingSwitchOriginRef.current = null;
         const audio = audioRef.current;
         if (audio) {
-          if (audio.readyState >= 1) {
+          if (activeAudioKeyRef.current === key && audio.readyState >= 1) {
             audio.currentTime = requestedSeekSec;
+            currentTimeRef.current = requestedSeekSec;
             setCurrentTime(requestedSeekSec);
             savePlaybackPosition(track.episode_id, requestedSeekSec, track.variant);
           } else {
-            pendingResumeTimeRef.current = requestedSeekSec;
+            pendingResumeTimeRef.current = {
+              seconds: requestedSeekSec,
+              isExactSeek: true,
+            };
+            currentTimeRef.current = requestedSeekSec;
+            setCurrentTime(requestedSeekSec);
           }
           if (audio.paused) {
+            wantPlayRef.current = true;
             void audio.play().catch(() => {});
           }
         }
@@ -268,17 +514,64 @@ export function AudioPlayerBar({
       return;
     }
 
-    loadedKeyRef.current = key;
+    const isVariantSwitch =
+      prevLoaded !== null &&
+      prevLoaded.episode_id === track.episode_id &&
+      prevLoaded.variant !== track.variant;
+
+    loadedTrackRef.current = {
+      episode_id: track.episode_id,
+      variant: track.variant,
+    };
     errorRetriedKeyRef.current = null;
     lastSavedSecRef.current = -1;
+
+    if (isVariantSwitch && requestedSeekSec === undefined) {
+      const prevKey = trackCacheKey(prevLoaded);
+      const origin: VariantSwitchOrigin =
+        pendingSwitchOriginRef.current?.episode_id === track.episode_id
+          ? pendingSwitchOriginRef.current
+          : {
+              episode_id: prevLoaded.episode_id,
+              variant: prevLoaded.variant,
+              seconds: getEffectiveTime(prevKey),
+            };
+      pendingSwitchOriginRef.current = origin;
+      savePlaybackPosition(origin.episode_id, origin.seconds, origin.variant);
+
+      const shouldAutoPlay = wantPlayRef.current;
+      activeAudioKeyRef.current = null;
+      if (audioRef.current && !audioRef.current.paused) {
+        audioRef.current.pause();
+      }
+
+      setDuration(track.duration_seconds ?? 0);
+      void loadAndPlayEpisode(track, {
+        mapFrom: { variant: origin.variant, seconds: origin.seconds },
+        autoPlay: shouldAutoPlay,
+      });
+      return;
+    }
+
+    pendingSwitchOriginRef.current = null;
+    activeAudioKeyRef.current = null;
+    if (audioRef.current && !audioRef.current.paused) {
+      audioRef.current.pause();
+    }
+
     const initialPos =
       requestedSeekSec !== undefined
         ? requestedSeekSec
         : getSavedPlaybackPosition(track.episode_id, track.variant);
+    currentTimeRef.current = initialPos;
     setCurrentTime(initialPos);
     setDuration(track.duration_seconds ?? 0);
     const shouldAutoPlay = playSignal > 0 || requestedSeekSec !== undefined;
-    void loadAndPlayEpisode(track, false, requestedSeekSec, shouldAutoPlay);
+    void loadAndPlayEpisode(track, {
+      resumeAt: requestedSeekSec,
+      isExactSeek: requestedSeekSec !== undefined,
+      autoPlay: shouldAutoPlay,
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [track?.episode_id, track?.variant, playSignal, seekRequest?.seq]);
 
@@ -295,37 +588,40 @@ export function AudioPlayerBar({
     }
   }, [expanded]);
 
-  const seekBy = useCallback(
-    (deltaSeconds: number) => {
-      const audio = audioRef.current;
-      if (!audio || !track) return;
-      const maxDur = Number.isFinite(audio.duration)
-        ? audio.duration
-        : duration;
-      const next = Math.max(
-        0,
-        Math.min(maxDur || Number.MAX_SAFE_INTEGER, audio.currentTime + deltaSeconds)
-      );
-      audio.currentTime = next;
-      setCurrentTime(next);
-      savePlaybackPosition(track.episode_id, next, track.variant);
-    },
-    [duration, track]
-  );
-
   const seekTo = useCallback(
     (seconds: number) => {
       const audio = audioRef.current;
       if (!audio || !track) return;
+      const key = trackCacheKey(track);
+      const isActiveReady =
+        activeAudioKeyRef.current === key && audio.readyState >= 1;
       const maxDur = Number.isFinite(audio.duration)
         ? audio.duration
         : duration;
-      const clamped = Math.max(0, Math.min(maxDur || seconds, seconds));
-      audio.currentTime = clamped;
+      const clamped =
+        maxDur > 0
+          ? Math.max(0, Math.min(maxDur, seconds))
+          : Math.max(0, seconds);
+      pendingSwitchOriginRef.current = null;
+      if (isActiveReady) {
+        pendingResumeTimeRef.current = null;
+        audio.currentTime = clamped;
+      } else {
+        pendingResumeTimeRef.current = { seconds: clamped, isExactSeek: true };
+      }
+      currentTimeRef.current = clamped;
       setCurrentTime(clamped);
       savePlaybackPosition(track.episode_id, clamped, track.variant);
     },
     [duration, track]
+  );
+
+  const seekBy = useCallback(
+    (deltaSeconds: number) => {
+      if (!track) return;
+      seekTo(getEffectiveTime(trackCacheKey(track)) + deltaSeconds);
+    },
+    [getEffectiveTime, seekTo, track]
   );
 
   const togglePlayPauseRef = useRef(togglePlayPause);
@@ -390,7 +686,6 @@ export function AudioPlayerBar({
   }, [trackArtwork, trackEpisodeId, trackShow, trackTitle]);
 
   useEffect(() => {
-    isPlayingRef.current = isPlaying;
     if (!("mediaSession" in navigator)) return;
     navigator.mediaSession.playbackState = !track
       ? "none"
@@ -418,11 +713,10 @@ export function AudioPlayerBar({
 
   useEffect(() => {
     if (!track) return;
+    const key = trackCacheKey(track);
 
     const persistNow = () => {
-      const audio = audioRef.current;
-      if (!audio) return;
-      savePlaybackPosition(track.episode_id, audio.currentTime, track.variant);
+      savePlaybackPosition(track.episode_id, getEffectiveTime(key), track.variant);
     };
 
     const handleVisibility = () => {
@@ -432,14 +726,14 @@ export function AudioPlayerBar({
       }
       if (document.visibilityState === "visible") {
         const audio = audioRef.current;
-        const cached = urlCacheRef.current.get(trackCacheKey(track));
+        const cached = urlCacheRef.current.get(key);
         if (audio && audio.paused && isCachedUrlStale(cached)) {
-          void loadAndPlayEpisode(
-            track,
-            true,
-            audio.currentTime || currentTime,
-            false
-          );
+          void loadAndPlayEpisode(track, {
+            forceRefresh: true,
+            resumeAt: getEffectiveTime(key),
+            isExactSeek: pendingResumeTimeRef.current?.isExactSeek ?? false,
+            autoPlay: false,
+          });
         }
       }
     };
@@ -450,7 +744,7 @@ export function AudioPlayerBar({
       window.removeEventListener("pagehide", persistNow);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [currentTime, isCachedUrlStale, loadAndPlayEpisode, track]);
+  }, [getEffectiveTime, isCachedUrlStale, loadAndPlayEpisode, track]);
 
   function handleSelectSpeed(idx: number) {
     setSpeedIndex(idx);
@@ -505,32 +799,24 @@ export function AudioPlayerBar({
         playsInline
         onLoadedMetadata={() => {
           const audio = audioRef.current;
-          if (!audio) return;
+          if (!audio || activeAudioKeyRef.current !== trackKey) return;
           if (Number.isFinite(audio.duration) && audio.duration > 0) {
             setDuration(audio.duration);
           }
-          if (pendingResumeTimeRef.current !== null) {
-            const targetTime = pendingResumeTimeRef.current;
-            pendingResumeTimeRef.current = null;
-            if (
-              !Number.isFinite(audio.duration) ||
-              targetTime < audio.duration - 2
-            ) {
-              audio.currentTime = targetTime;
-              setCurrentTime(targetTime);
-            }
-          }
+          applyPendingSeek(audio, track);
         }}
         onPlay={() => {
-          isPlayingRef.current = true;
+          if (activeAudioKeyRef.current !== trackKey) return;
+          wantPlayRef.current = true;
           setIsPlaying(true);
           onPlayingChange(true);
         }}
         onPause={() => {
-          isPlayingRef.current = false;
+          if (activeAudioKeyRef.current !== trackKey) return;
+          wantPlayRef.current = false;
           setIsPlaying(false);
           onPlayingChange(false);
-          if (audioRef.current) {
+          if (audioRef.current && pendingResumeTimeRef.current === null) {
             savePlaybackPosition(
               track.episode_id,
               audioRef.current.currentTime,
@@ -540,8 +826,10 @@ export function AudioPlayerBar({
         }}
         onTimeUpdate={() => {
           const audio = audioRef.current;
-          if (!audio) return;
+          if (!audio || activeAudioKeyRef.current !== trackKey) return;
+          if (pendingResumeTimeRef.current !== null) return;
           const nowSec = audio.currentTime;
+          currentTimeRef.current = nowSec;
           setCurrentTime(nowSec);
           const wholeSec = Math.floor(nowSec);
           if (wholeSec !== lastSavedSecRef.current) {
@@ -550,20 +838,28 @@ export function AudioPlayerBar({
           }
         }}
         onEnded={() => {
+          if (activeAudioKeyRef.current !== trackKey) return;
+          wantPlayRef.current = false;
           setIsPlaying(false);
           onPlayingChange(false);
           savePlaybackPosition(track.episode_id, 0, track.variant);
         }}
         onError={() => {
+          if (activeAudioKeyRef.current !== trackKey) return;
           if (errorRetriedKeyRef.current === trackKey) {
             setError("Audio playback failed. Tap Play to retry.");
+            wantPlayRef.current = false;
             setIsPlaying(false);
             onPlayingChange(false);
             return;
           }
           errorRetriedKeyRef.current = trackKey;
-          const resumeAt = audioRef.current?.currentTime || currentTime;
-          void loadAndPlayEpisode(track, true, resumeAt, isPlayingRef.current);
+          void loadAndPlayEpisode(track, {
+            forceRefresh: true,
+            resumeAt: getEffectiveTime(trackKey),
+            isExactSeek: pendingResumeTimeRef.current?.isExactSeek ?? false,
+            autoPlay: wantPlayRef.current,
+          });
         }}
       />
 

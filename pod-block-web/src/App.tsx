@@ -375,6 +375,9 @@ export function App() {
         if (variant === "clean" && prev.has_clean_audio === false) {
           return prev;
         }
+        if (variant === prev.variant && seekToSeconds === undefined) {
+          return prev;
+        }
         const matched = feedItems.find(
           (entry) => entry.episode_id === prev.episode_id
         );

@@ -109,6 +109,7 @@ export function toEpisodeDetail(
         ad_count: adIntervals ? adIntervals.length : null,
         mp3_rss_link: episode.mp3_rss_link,
         ad_intervals: adIntervals,
+        kept_audio_segments: episode.kept_audio_segments ?? null,
         ad_extraction_model: includeAdmin
             ? (episode.ad_extraction_model ?? null)
             : null,
@@ -426,6 +427,12 @@ export function createGetEpisodeAudioHandler(deps: {
                 }
 
                 const expiresIn = 14400; // 4 hours so paused/resumed Range requests don't expire mid-episode
+                const timelineFields = {
+                    kept_audio_segments: episode.kept_audio_segments ?? null,
+                    ...(episode.kept_audio_segments?.length
+                        ? {}
+                        : { ad_intervals: episode.ad_intervals ?? null }),
+                };
 
                 if (variantParam === "original") {
                     if (episode.path_to_s3) {
@@ -454,6 +461,7 @@ export function createGetEpisodeAudioHandler(deps: {
                                 duration_seconds: null,
                                 ads_removed_seconds: null,
                                 variant: "original",
+                                ...timelineFields,
                             });
                         } catch (headErr: any) {
                             const statusCode = headErr?.$metadata?.httpStatusCode;
@@ -480,6 +488,7 @@ export function createGetEpisodeAudioHandler(deps: {
                         duration_seconds: null,
                         ads_removed_seconds: null,
                         variant: "original",
+                        ...timelineFields,
                     });
                 }
 
@@ -512,6 +521,7 @@ export function createGetEpisodeAudioHandler(deps: {
                     duration_seconds: episode.clean_audio_duration_seconds ?? null,
                     ads_removed_seconds: episode.ads_removed_seconds ?? null,
                     variant: "clean",
+                    ...timelineFields,
                 });
             } catch (error) {
                 console.error("Error generating pre-signed audio URL:", error);
