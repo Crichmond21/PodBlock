@@ -1,0 +1,46 @@
+name: Live Feed E2E
+
+on:
+  pull_request:
+    branches:
+      - main
+      - master
+    paths:
+      - 'pod-block-worker/src/**'
+      - 'pod-block-worker/package*.json'
+      - '.github/workflows/e2e-live-feeds.yml'
+  schedule:
+    # Daily canary check at 13:00 UTC to catch upstream podcast host changes early
+    - cron: '0 13 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: live-feed-e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  live-feed-e2e:
+    name: Live Podcast Feed E2E
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./pod-block-worker
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: 'pod-block-worker/package-lock.json'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run live feed E2E tests
+        run: npm run test:e2e:feeds
