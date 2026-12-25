@@ -502,31 +502,37 @@ export async function fetchAndParsePodcastFeed(
     };
 }
 
-export const FetchPodcastFeedHandler: apiCallHandler = {
-    path: "/podcasts/feed",
-    method: "GET",
-    handle: async (ctx: ApiRequestContext) => {
-        try {
-            const rssUrl = ctx.queryParams?.rssUrl?.trim();
-            if (!rssUrl) {
-                return jsonResponse(400, { message: "Missing rssUrl query parameter" });
-            }
+export function createFetchPodcastFeedHandler(
+    deps: FetchPodcastFeedDeps = {}
+): apiCallHandler {
+    return {
+        path: "/podcasts/feed",
+        method: "GET",
+        handle: async (ctx: ApiRequestContext) => {
+            try {
+                const rssUrl = ctx.queryParams?.rssUrl?.trim();
+                if (!rssUrl) {
+                    return jsonResponse(400, { message: "Missing rssUrl query parameter" });
+                }
 
-            const limit = parseLimit(ctx.queryParams?.limit, 15, MAX_FEED_LIMIT);
-            const feed = await fetchAndParsePodcastFeed(rssUrl, limit);
-            return jsonResponse(
-                200,
-                feed,
-                { "Cache-Control": "private, max-age=60" }
-            );
-        } catch (error) {
-            console.warn("Failed to load podcast RSS feed:", ctx.queryParams?.rssUrl, error);
-            return jsonResponse(400, {
-                message:
-                    error instanceof Error
-                        ? error.message
-                        : "Invalid podcast RSS feed",
-            });
-        }
-    },
-};
+                const limit = parseLimit(ctx.queryParams?.limit, 15, MAX_FEED_LIMIT);
+                const feed = await fetchAndParsePodcastFeed(rssUrl, limit, deps);
+                return jsonResponse(
+                    200,
+                    feed,
+                    { "Cache-Control": "private, max-age=60" }
+                );
+            } catch (error) {
+                console.warn("Failed to load podcast RSS feed:", ctx.queryParams?.rssUrl, error);
+                return jsonResponse(400, {
+                    message:
+                        error instanceof Error
+                            ? error.message
+                            : "Invalid podcast RSS feed",
+                });
+            }
+        },
+    };
+}
+
+export const FetchPodcastFeedHandler: apiCallHandler = createFetchPodcastFeedHandler();

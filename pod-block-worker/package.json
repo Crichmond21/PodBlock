@@ -6,6 +6,7 @@
   "license": "MIT",
   "scripts": {
     "test": "jest --coverage",
+    "test:e2e:feeds": "jest --runInBand --testMatch='**/__e2e__/**/*.e2e.ts'",
     "publish": "bash ./build-all.sh",
     "deploy": "sls deploy"
   },
@@ -39,7 +40,8 @@
   "jest": {
     "preset": "ts-jest",
     "collectCoverageFrom": [
-      "src/**/*"
+      "src/**/*",
+      "!src/__e2e__/**"
     ],
     "globals": {
       "ts-jest": {
