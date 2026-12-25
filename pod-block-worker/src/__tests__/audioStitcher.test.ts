@@ -115,7 +115,60 @@ describe("audioStitcher", () => {
         expect(script).toContain(
             "[0:a]atrim=start=20.000:end=40.000,asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.015[a1]"
         );
-        expect(script).toContain("[a0][a1]concat=n=2:v=0:a=1[out]");
+        expect(script).toContain(
+            "[a0][a1]concat=n=2:v=0:a=1,aresample=async=1:first_pts=0,asetnsamples=n=1152:p=1[out]"
+        );
+    });
+
+    it("falls back to intermediate PCM WAV encoding if direct libmp3lame stitch fails", async () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "podblock-stitch-fb-"));
+        const inputPath = path.join(tmpDir, "in.mp3");
+        const outputPath = path.join(tmpDir, "out.mp3");
+        fs.writeFileSync(inputPath, Buffer.from("fake-mp3"));
+
+        const calls: string[][] = [];
+        const runFfmpeg = jest.fn(async (args: string[]) => {
+            calls.push(args);
+            if (calls.length === 1) {
+                throw new Error(
+                    "ffmpeg ad-stitch failed: [libmp3lame] inadequate AVFrame plane padding"
+                );
+            }
+            if (calls.length === 2) {
+                // Intermediate WAV output
+                fs.writeFileSync(args[args.length - 1], Buffer.from("fake-wav"));
+            }
+            if (calls.length === 3) {
+                fs.writeFileSync(args[args.length - 1], Buffer.from("clean-mp3"));
+            }
+        });
+
+        const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+            await stitchCleanAudio(
+                inputPath,
+                outputPath,
+                [
+                    { startSeconds: 0, endSeconds: 10.123 },
+                    { startSeconds: 30.456, endSeconds: 60 },
+                ],
+                60,
+                { runFfmpeg }
+            );
+
+            expect(calls).toHaveLength(3);
+            expect(calls[0]).toContain("libmp3lame");
+            expect(calls[1]).toContain("pcm_s16le");
+            expect(calls[2]).toContain("libmp3lame");
+            expect(calls[2]).toContain("1:a");
+            expect(fs.readFileSync(outputPath).toString()).toBe("clean-mp3");
+            // Temp filter script and fallback WAV are cleaned up
+            expect(fs.existsSync(path.join(tmpDir, "out_filter.txt"))).toBe(false);
+            expect(fs.existsSync(path.join(tmpDir, "out_fallback.wav"))).toBe(false);
+        } finally {
+            warnSpy.mockRestore();
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
     });
 
     it("copies original file directly when no ads are cut", async () => {
