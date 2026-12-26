@@ -194,7 +194,10 @@ export interface AdminUsageSummary {
   total_episodes_processed: number;
   total_episodes_completed: number;
   total_episodes_in_progress: number;
+  total_episodes_stale?: number;
   total_episodes_failed: number;
+  episodes_completed_24h?: number;
+  episodes_failed_24h?: number;
   total_ads_removed_seconds: number;
   total_clean_audio_seconds: number;
   total_subscriptions: number;
@@ -223,6 +226,7 @@ export interface AdminUserUsage {
 export interface AdminUsageResponse {
   generated_at: string;
   daily_job_limit: number;
+  quota_resets_at?: string;
   summary: AdminUsageSummary;
   users: AdminUserUsage[];
 }

@@ -169,6 +169,8 @@ describe("GetUsageAdminHandler", () => {
                         requested_by_user_id: "u-admin",
                         clean_audio_duration_seconds: 1800,
                         ads_removed_seconds: 120,
+                        ad_removal_completed_at: "2026-12-24T10:00:00.000Z",
+                        updated_at: "2026-12-24T10:00:00.000Z",
                         ad_extraction_usage: {
                             inputTokens: 1000,
                             outputTokens: 200,
@@ -192,6 +194,7 @@ describe("GetUsageAdminHandler", () => {
                         mp3_rss_link: "https://example.com/e2.mp3",
                         extraction_status: transactionStatus.Transcribing,
                         requested_by_user_id: "u-friend",
+                        updated_at: "2026-12-24T14:50:00.000Z",
                     },
                     {
                         episode_guid: "e3",
@@ -201,6 +204,7 @@ describe("GetUsageAdminHandler", () => {
                         date_published: "2026-12-23T00:00:00.000Z",
                         mp3_rss_link: "https://example.com/e3.mp3",
                         extraction_status: transactionStatus.Error,
+                        updated_at: "2026-12-23T00:00:00.000Z",
                     },
                 ]),
             },
@@ -247,6 +251,7 @@ describe("GetUsageAdminHandler", () => {
         expect(res.statusCode).toBe(200);
         const body = JSON.parse(res.body!);
 
+        expect(body.quota_resets_at).toBe("2026-12-25T00:00:00.000Z");
         expect(body.summary).toEqual({
             total_users: 3,
             approved_users: 2,
@@ -257,7 +262,10 @@ describe("GetUsageAdminHandler", () => {
             total_episodes_processed: 3,
             total_episodes_completed: 1,
             total_episodes_in_progress: 1,
+            total_episodes_stale: 0,
             total_episodes_failed: 1,
+            episodes_completed_24h: 1,
+            episodes_failed_24h: 0,
             total_ads_removed_seconds: 120,
             total_clean_audio_seconds: 1800,
             total_subscriptions: 3,
@@ -288,6 +296,107 @@ describe("GetUsageAdminHandler", () => {
             subscription_count: 1,
             flags_submitted_count: 1,
         });
+    });
+
+    it("separates stale jobs from running, excludes revoked users from active KPI, and reflects viewer activity immediately", async () => {
+        const now = new Date("2026-12-26T15:00:00.000Z");
+
+        const handler = createGetUsageAdminHandler({
+            usersDb: {
+                scanAll: jest.fn().mockResolvedValue([
+                    {
+                        user_id: "u-admin",
+                        email: "admin@example.com",
+                        role: "admin",
+                        status: "approved",
+                        created_at: "2026-12-01T00:00:00.000Z",
+                        updated_at: "2026-12-01T00:00:00.000Z",
+                        // Stale DB value before concurrent recordUserActivity finishes
+                        last_active_at: "2026-12-20T00:00:00.000Z",
+                    },
+                    {
+                        user_id: "u-revoked-recent",
+                        email: "revoked@example.com",
+                        role: "user",
+                        status: "revoked",
+                        created_at: "2026-12-01T00:00:00.000Z",
+                        updated_at: "2026-12-26T14:00:00.000Z",
+                        last_active_at: "2026-12-26T13:30:00.000Z",
+                    },
+                ]),
+            },
+            userPodcastsDb: {
+                scanAll: jest.fn().mockResolvedValue([]),
+            },
+            episodeDb: {
+                scanAll: jest.fn().mockResolvedValue([
+                    {
+                        episode_guid: "ep-running",
+                        extraction_status: transactionStatus.Transcribing,
+                        updated_at: "2026-12-26T14:55:00.000Z",
+                    },
+                    {
+                        episode_guid: "ep-stale-old",
+                        extraction_status: transactionStatus.Transcribing,
+                        updated_at: "2026-12-25T10:00:00.000Z",
+                    },
+                    {
+                        episode_guid: "ep-stale-missing-ts",
+                        extraction_status: transactionStatus.Pending,
+                    },
+                    {
+                        episode_guid: "ep-done-24h",
+                        extraction_status: transactionStatus.Completed,
+                        ad_removal_completed_at: "2026-12-26T12:00:00.000Z",
+                    },
+                    {
+                        episode_guid: "ep-done-old",
+                        extraction_status: transactionStatus.Completed,
+                        ad_removal_completed_at: "2026-12-20T12:00:00.000Z",
+                    },
+                    {
+                        episode_guid: "ep-err-24h",
+                        extraction_status: transactionStatus.Error,
+                        updated_at: "2026-12-26T10:00:00.000Z",
+                    },
+                ]),
+            },
+            getDailyQuotaCounts: jest.fn().mockResolvedValue(new Map()),
+            dailyLimit: 20,
+            now: () => now,
+        });
+
+        const res = await handler.handle({
+            method: "GET",
+            path: "/admin/usage",
+            pathParams: {},
+            auth: {
+                user_id: "u-admin",
+                email: "admin@example.com",
+                role: "admin",
+                status: "approved",
+            },
+        });
+
+        expect(res.statusCode).toBe(200);
+        const body = JSON.parse(res.body!);
+
+        // Viewing admin counts as active immediately; revoked user does NOT inflate active KPI
+        expect(body.summary.approved_users).toBe(1);
+        expect(body.summary.revoked_users).toBe(1);
+        expect(body.summary.active_last_24h).toBe(1);
+        expect(body.summary.active_last_7d).toBe(1);
+        expect(body.users[0].user_id).toBe("u-admin");
+        expect(body.users[0].last_active_at).toBe("2026-12-26T15:00:00.000Z");
+
+        // Stale in-progress episodes are separated from actively running ones
+        expect(body.summary.total_episodes_in_progress).toBe(1);
+        expect(body.summary.total_episodes_stale).toBe(2);
+        expect(body.summary.total_episodes_completed).toBe(2);
+        expect(body.summary.episodes_completed_24h).toBe(1);
+        expect(body.summary.total_episodes_failed).toBe(1);
+        expect(body.summary.episodes_failed_24h).toBe(1);
+        expect(body.quota_resets_at).toBe("2026-12-27T00:00:00.000Z");
     });
 
     it("records audio play usage when authenticated user fetches clean audio", async () => {

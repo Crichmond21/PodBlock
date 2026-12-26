@@ -3,12 +3,10 @@ import {
   approveAdminUser,
   inviteAdminUser,
   listAdminFlags,
-  listAdminUsers,
   resolveAdminFlag,
   revokeAdminUser,
 } from "../api/client";
 import {
-  AdminUser,
   FlaggedEpisodeSummary,
   MeResponse,
   UserRole,
@@ -21,11 +19,9 @@ interface AdminViewProps {
 }
 
 export function AdminView({ me }: AdminViewProps) {
-  const [users, setUsers] = useState<AdminUser[]>([]);
   const [flaggedEpisodes, setFlaggedEpisodes] = useState<FlaggedEpisodeSummary[]>(
     []
   );
-  const [loading, setLoading] = useState(true);
   const [loadingFlags, setLoadingFlags] = useState(true);
   const [usageRefreshToken, setUsageRefreshToken] = useState(0);
   const [busyFlagIds, setBusyFlagIds] = useState<Record<string, boolean>>({});
@@ -38,24 +34,6 @@ export function AdminView({ me }: AdminViewProps) {
 
   useEffect(() => {
     let active = true;
-    (async () => {
-      try {
-        const items = await listAdminUsers();
-        if (active) {
-          setUsers(
-            [...items].sort((a, b) => a.email.localeCompare(b.email))
-          );
-        }
-      } catch (err) {
-        if (active) {
-          setError(
-            err instanceof Error ? err.message : "Failed to load users."
-          );
-        }
-      } finally {
-        if (active) setLoading(false);
-      }
-    })();
     (async () => {
       try {
         const flagItems = await listAdminFlags();
@@ -87,10 +65,6 @@ export function AdminView({ me }: AdminViewProps) {
     try {
       const { user, invite_email_sent, invite_email_error } =
         await inviteAdminUser(trimmed, role);
-      setUsers((prev) => {
-        const others = prev.filter((u) => u.user_id !== user.user_id);
-        return [...others, user].sort((a, b) => a.email.localeCompare(b.email));
-      });
       setEmail("");
       setRole("user");
       setNotice(
@@ -121,8 +95,10 @@ export function AdminView({ me }: AdminViewProps) {
         action === "approve"
           ? await approveAdminUser(userId)
           : await revokeAdminUser(userId);
-      setUsers((prev) =>
-        prev.map((u) => (u.user_id === userId ? updated : u))
+      setNotice(
+        action === "approve"
+          ? `Approved ${updated.email}.`
+          : `Revoked access for ${updated.email}.`
       );
       setUsageRefreshToken((n) => n + 1);
     } catch (err) {
@@ -165,7 +141,12 @@ export function AdminView({ me }: AdminViewProps) {
       )}
       {notice && <div className="banner banner-info">{notice}</div>}
 
-      <UsageDashboard refreshToken={usageRefreshToken} />
+      <UsageDashboard
+        currentUserId={me.user_id}
+        refreshToken={usageRefreshToken}
+        busyUserIds={busyUserIds}
+        onUserStatusAction={handleStatusAction}
+      />
 
       <section className="card stack">
         <h2 className="section-title">Invite user</h2>
@@ -258,71 +239,6 @@ export function AdminView({ me }: AdminViewProps) {
                 })}
               </div>
             ))}
-          </div>
-        )}
-      </section>
-
-      <section className="card stack">
-        <h2 className="section-title">Users ({users.length})</h2>
-        {loading ? (
-          <p className="muted">Loading users...</p>
-        ) : users.length === 0 ? (
-          <p className="muted">No user records found.</p>
-        ) : (
-          <div className="list">
-            {users.map((user) => {
-              const isSelf = user.user_id === me.user_id;
-              const isBusy = Boolean(busyUserIds[user.user_id]);
-              return (
-                <div key={user.user_id} className="user-row">
-                  <div className="sub-meta">
-                    <div className="sub-title">{user.email}</div>
-                    <div className="user-badges">
-                      <span className="badge badge-neutral">{user.role}</span>
-                      <span
-                        className={`badge ${
-                          user.status === "approved"
-                            ? "badge-ready"
-                            : "badge-error"
-                        }`}
-                      >
-                        {user.status}
-                      </span>
-                    </div>
-                  </div>
-                  <div className="user-actions">
-                    {user.status !== "approved" ? (
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        disabled={isBusy}
-                        onClick={() =>
-                          void handleStatusAction(user.user_id, "approve")
-                        }
-                      >
-                        {isBusy ? "..." : "Approve"}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        disabled={isBusy || isSelf}
-                        title={
-                          isSelf
-                            ? "Cannot revoke your own account"
-                            : "Revoke access"
-                        }
-                        onClick={() =>
-                          void handleStatusAction(user.user_id, "revoke")
-                        }
-                      >
-                        {isBusy ? "..." : "Revoke"}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
           </div>
         )}
       </section>

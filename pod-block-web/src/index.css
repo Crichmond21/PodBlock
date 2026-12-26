@@ -268,6 +268,11 @@ select:focus {
   font-size: 13px;
 }
 
+.btn-xs {
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
 .btn-primary {
   background-color: var(--accent);
   color: var(--accent-text);
@@ -483,6 +488,12 @@ select:focus {
   color: var(--err-text);
   background-color: var(--err-bg);
   border-color: var(--err-border);
+}
+
+.badge-xs {
+  padding: 1px 5px;
+  font-size: 11px;
+  line-height: 1.3;
 }
 
 .badge-neutral {
@@ -1190,22 +1201,126 @@ select:focus {
   }
 }
 
-.usage-user-card {
-  padding: 10px 12px;
+.usage-table {
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  background-color: var(--surface);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  overflow: hidden;
 }
 
-.usage-quota-summary {
+.usage-table-head,
+.usage-table-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.9fr) 64px 44px 44px 40px 42px 66px;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+}
+
+.usage-table-head {
+  background-color: var(--surface-muted);
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+}
+
+.usage-col-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  color: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.usage-col-btn:hover {
+  color: var(--text);
+}
+
+.usage-col-left {
+  text-align: left;
+}
+
+.usage-col-right {
+  text-align: right;
+}
+
+.usage-col-label {
+  white-space: nowrap;
+}
+
+.usage-table-row {
+  border-bottom: 1px solid var(--border);
+  background-color: var(--surface);
+  font-size: 13px;
+}
+
+.usage-table-row:last-child {
+  border-bottom: none;
+}
+
+.usage-table-row:hover {
+  background-color: var(--surface-muted);
+}
+
+.usage-table-row-revoked .usage-user-email {
+  color: var(--text-muted);
+}
+
+.usage-cell-user {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.usage-user-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.usage-user-email {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.usage-user-sub {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-cell-quota {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 4px;
-  flex-shrink: 0;
+  gap: 3px;
+}
+
+.usage-cell-num {
+  text-align: right;
+}
+
+.usage-num {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-cell-action {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.usage-cell-mobile-stats {
+  display: none;
 }
 
 .usage-quota-bar {
@@ -1215,6 +1330,11 @@ select:focus {
   background-color: var(--surface-muted);
   overflow: hidden;
   border: 1px solid var(--border);
+}
+
+.usage-quota-bar-sm {
+  width: 52px;
+  height: 4px;
 }
 
 .usage-quota-fill {
@@ -1231,29 +1351,42 @@ select:focus {
   background-color: var(--err-text);
 }
 
-.usage-stats-row {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
-}
-
-@media (max-width: 440px) {
-  .usage-stats-row {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+@media (max-width: 560px) {
+  .usage-table-head {
+    display: none;
   }
-}
 
-.usage-stat-item {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-}
+  .usage-table-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
+    row-gap: 4px;
+    padding: 9px 10px;
+  }
 
-.usage-stat-item strong {
-  font-size: 14px;
-  font-weight: 600;
+  .usage-cell-user {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .usage-cell-action {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .usage-cell-quota,
+  .usage-cell-num {
+    display: none;
+  }
+
+  .usage-cell-mobile-stats {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    grid-column: 1 / -1;
+    grid-row: 2;
+    font-size: 12px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
 }

@@ -19,6 +19,7 @@ import {
 import { getUsersTableName } from "../utils/authMiddleware";
 import { DynamoDBHandler } from "../utils/dynamoDBHandler";
 import { getDailyProcessingLimit } from "../utils/rateLimiter";
+import { isEpisodeInProgressStale } from "./episodes.handler";
 import {
     ApiRequestContext,
     apiCallHandler,
@@ -498,15 +499,27 @@ const SavedPodcastUsageProjectionSchema = z.object({
     user_id: z.string().min(1),
 });
 
-const EpisodeUsageProjectionSchema = z.object({
-    episode_guid: z.string().min(1),
-    extraction_status: Episode.shape.extraction_status,
-    ads_removed_seconds: z.number().nonnegative().optional(),
-    clean_audio_duration_seconds: z.number().nonnegative().optional(),
-    ad_extraction_usage: Episode.shape.ad_extraction_usage,
-    requested_by_user_id: z.string().min(1).optional(),
-    ad_flags: z.array(AdFlagSchema).optional(),
-});
+const EpisodeUsageProjectionSchema = z
+    .object({
+        episode_guid: z.string().min(1),
+        extraction_status: Episode.shape.extraction_status.catch(
+            transactionStatus.NotStarted
+        ),
+        ads_removed_seconds: z.number().nonnegative().nullish(),
+        clean_audio_duration_seconds: z.number().nonnegative().nullish(),
+        ad_extraction_usage: z
+            .object({
+                inputTokens: z.number().nonnegative().optional(),
+                outputTokens: z.number().nonnegative().optional(),
+            })
+            .nullish(),
+        requested_by_user_id: z.string().min(1).nullish(),
+        ad_flags: z.array(AdFlagSchema).nullish(),
+        created_at: z.string().nullish(),
+        updated_at: z.string().nullish(),
+        ad_removal_completed_at: z.string().nullish(),
+    })
+    .passthrough();
 
 function pickLatestIsoTimestamp(
     ...candidates: Array<string | undefined | null>
@@ -552,11 +565,19 @@ export function createGetUsageAdminHandler(
         path: "/admin/usage",
         method: "GET",
         requireAdmin: true,
-        handle: async () => {
+        handle: async (ctx: ApiRequestContext) => {
             try {
                 const now = nowFn();
                 const nowMs = now.getTime();
+                const nowIso = now.toISOString();
                 const dailyLimit = deps.dailyLimit ?? getDailyProcessingLimit();
+                const quotaResetsAt = new Date(
+                    Date.UTC(
+                        now.getUTCFullYear(),
+                        now.getUTCMonth(),
+                        now.getUTCDate() + 1
+                    )
+                ).toISOString();
 
                 const [userRows, subscriptionRows, episodeRows] =
                     await Promise.all([
@@ -567,7 +588,7 @@ export function createGetUsageAdminHandler(
                         }),
                         episodes.scanAll({
                             projectionExpression:
-                                "episode_guid, extraction_status, ads_removed_seconds, clean_audio_duration_seconds, ad_extraction_usage, requested_by_user_id, ad_flags",
+                                "episode_guid, extraction_status, ads_removed_seconds, clean_audio_duration_seconds, ad_extraction_usage, requested_by_user_id, ad_flags, created_at, updated_at, ad_removal_completed_at",
                             itemSchema: EpisodeUsageProjectionSchema,
                         }),
                     ]);
@@ -585,11 +606,17 @@ export function createGetUsageAdminHandler(
                     );
                 }
 
+                const dayCutoffMs = nowMs - 24 * 3600 * 1000;
+                const weekCutoffMs = nowMs - 7 * 24 * 3600 * 1000;
+
                 const flagsByUser = new Map<string, number>();
                 const requestedEpisodesByUser = new Map<string, number>();
                 let totalEpisodesCompleted = 0;
                 let totalEpisodesInProgress = 0;
+                let totalEpisodesStale = 0;
                 let totalEpisodesFailed = 0;
+                let episodesCompleted24h = 0;
+                let episodesFailed24h = 0;
                 let totalAdsRemovedSeconds = 0;
                 let totalCleanAudioSeconds = 0;
                 let totalOpenFlags = 0;
@@ -599,10 +626,37 @@ export function createGetUsageAdminHandler(
                 for (const ep of episodeRows) {
                     if (ep.extraction_status === transactionStatus.Completed) {
                         totalEpisodesCompleted += 1;
+                        const completedTs = pickLatestIsoTimestamp(
+                            ep.ad_removal_completed_at,
+                            ep.updated_at
+                        );
+                        if (completedTs && Date.parse(completedTs) >= dayCutoffMs) {
+                            episodesCompleted24h += 1;
+                        }
                     } else if (IN_PROGRESS_STATUSES.has(ep.extraction_status)) {
-                        totalEpisodesInProgress += 1;
+                        if (
+                            isEpisodeInProgressStale(
+                                {
+                                    extraction_status: ep.extraction_status,
+                                    created_at: ep.created_at ?? undefined,
+                                    updated_at: ep.updated_at ?? undefined,
+                                },
+                                nowMs
+                            )
+                        ) {
+                            totalEpisodesStale += 1;
+                        } else {
+                            totalEpisodesInProgress += 1;
+                        }
                     } else if (ep.extraction_status === transactionStatus.Error) {
                         totalEpisodesFailed += 1;
+                        const failedTs = pickLatestIsoTimestamp(
+                            ep.updated_at,
+                            ep.created_at
+                        );
+                        if (failedTs && Date.parse(failedTs) >= dayCutoffMs) {
+                            episodesFailed24h += 1;
+                        }
                     }
 
                     if (
@@ -618,10 +672,18 @@ export function createGetUsageAdminHandler(
                         totalCleanAudioSeconds += ep.clean_audio_duration_seconds;
                     }
                     if (ep.ad_extraction_usage) {
-                        totalLlmInputTokens +=
-                            ep.ad_extraction_usage.inputTokens ?? 0;
-                        totalLlmOutputTokens +=
-                            ep.ad_extraction_usage.outputTokens ?? 0;
+                        if (
+                            typeof ep.ad_extraction_usage.inputTokens === "number" &&
+                            Number.isFinite(ep.ad_extraction_usage.inputTokens)
+                        ) {
+                            totalLlmInputTokens += ep.ad_extraction_usage.inputTokens;
+                        }
+                        if (
+                            typeof ep.ad_extraction_usage.outputTokens === "number" &&
+                            Number.isFinite(ep.ad_extraction_usage.outputTokens)
+                        ) {
+                            totalLlmOutputTokens += ep.ad_extraction_usage.outputTokens;
+                        }
                     }
                     if (ep.requested_by_user_id) {
                         requestedEpisodesByUser.set(
@@ -640,25 +702,29 @@ export function createGetUsageAdminHandler(
                     }
                 }
 
-                const dayCutoffMs = nowMs - 24 * 3600 * 1000;
-                const weekCutoffMs = nowMs - 7 * 24 * 3600 * 1000;
                 let approvedUsers = 0;
                 let revokedUsers = 0;
                 let activeLast24h = 0;
                 let activeLast7d = 0;
                 let jobsTodayTotal = 0;
 
+                const viewerUserId = ctx?.auth?.user_id;
+
                 const userUsage = userRows
                     .map((user) => {
-                        if (user.status === "approved") approvedUsers += 1;
+                        const isApproved = user.status === "approved";
+                        if (isApproved) approvedUsers += 1;
                         else revokedUsers += 1;
 
                         const lastActiveAt = pickLatestIsoTimestamp(
                             user.last_active_at,
                             user.last_processed_at,
-                            user.last_played_at
+                            user.last_played_at,
+                            isApproved && viewerUserId === user.user_id
+                                ? nowIso
+                                : undefined
                         );
-                        if (lastActiveAt) {
+                        if (isApproved && lastActiveAt) {
                             const activeMs = Date.parse(lastActiveAt);
                             if (!Number.isNaN(activeMs)) {
                                 if (activeMs >= dayCutoffMs) activeLast24h += 1;
@@ -704,8 +770,9 @@ export function createGetUsageAdminHandler(
                     });
 
                 return jsonResponse(200, {
-                    generated_at: now.toISOString(),
+                    generated_at: nowIso,
                     daily_job_limit: dailyLimit,
+                    quota_resets_at: quotaResetsAt,
                     summary: {
                         total_users: userRows.length,
                         approved_users: approvedUsers,
@@ -716,7 +783,10 @@ export function createGetUsageAdminHandler(
                         total_episodes_processed: episodeRows.length,
                         total_episodes_completed: totalEpisodesCompleted,
                         total_episodes_in_progress: totalEpisodesInProgress,
+                        total_episodes_stale: totalEpisodesStale,
                         total_episodes_failed: totalEpisodesFailed,
+                        episodes_completed_24h: episodesCompleted24h,
+                        episodes_failed_24h: episodesFailed24h,
                         total_ads_removed_seconds: Math.round(
                             totalAdsRemovedSeconds
                         ),
