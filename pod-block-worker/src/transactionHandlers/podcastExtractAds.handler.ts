@@ -64,7 +64,10 @@ export const extractEpisodeAds = async (
 
         await episodeDb.updateFields(
             { episode_guid: episodeId },
-            { extraction_status: transactionStatus.ExtractingAds }
+            {
+                extraction_status: transactionStatus.ExtractingAds,
+                updated_at: new Date().toISOString(),
+            }
         );
 
         const episode = await episodeDb.read({ episode_guid: episodeId });
@@ -173,6 +176,7 @@ export const extractEpisodeAds = async (
                     extraction_status: transactionStatus.Error,
                     error_message:
                         error instanceof Error ? error.message : String(error),
+                    updated_at: new Date().toISOString(),
                 }
             );
         } catch (dbError) {

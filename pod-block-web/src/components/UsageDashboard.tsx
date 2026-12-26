@@ -1,9 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getAdminUsage } from "../api/client";
 import { AdminUsageResponse } from "../types";
-import { formatRelativeDate } from "../utils/format";
+import { formatLocalTime, formatRelativeDate } from "../utils/format";
 
-type UsageSortKey = "active" | "jobs_today" | "processed" | "plays" | "email";
+type UsageSortKey =
+  | "active"
+  | "jobs_today"
+  | "processed"
+  | "plays"
+  | "subs"
+  | "flags"
+  | "email";
 
 function formatTotalTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "0m";
@@ -22,10 +29,21 @@ function formatCompactCount(count: number): string {
 }
 
 interface UsageDashboardProps {
+  currentUserId: string;
   refreshToken: number;
+  busyUserIds: Record<string, boolean>;
+  onUserStatusAction: (
+    userId: string,
+    action: "approve" | "revoke"
+  ) => Promise<void>;
 }
 
-export function UsageDashboard({ refreshToken }: UsageDashboardProps) {
+export function UsageDashboard({
+  currentUserId,
+  refreshToken,
+  busyUserIds,
+  onUserStatusAction,
+}: UsageDashboardProps) {
   const [usage, setUsage] = useState<AdminUsageResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -93,6 +111,14 @@ export function UsageDashboard({ refreshToken }: UsageDashboardProps) {
         if (b.audio_plays_count !== a.audio_plays_count) {
           return b.audio_plays_count - a.audio_plays_count;
         }
+      } else if (sortBy === "subs") {
+        if (b.subscription_count !== a.subscription_count) {
+          return b.subscription_count - a.subscription_count;
+        }
+      } else if (sortBy === "flags") {
+        if (b.flags_submitted_count !== a.flags_submitted_count) {
+          return b.flags_submitted_count - a.flags_submitted_count;
+        }
       } else if (sortBy === "email") {
         return a.email.localeCompare(b.email);
       } else {
@@ -109,14 +135,26 @@ export function UsageDashboard({ refreshToken }: UsageDashboardProps) {
     ? usage.summary.total_llm_input_tokens + usage.summary.total_llm_output_tokens
     : 0;
 
+  const staleCount = usage?.summary.total_episodes_stale ?? 0;
+  const completed24h = usage?.summary.episodes_completed_24h;
+  const failed24h = usage?.summary.episodes_failed_24h ?? 0;
+  const quotaResetLabel = usage?.quota_resets_at
+    ? formatLocalTime(usage.quota_resets_at)
+    : "";
+
+  const sortIndicator = (key: UsageSortKey) =>
+    sortBy === key ? " ↓" : "";
+
   return (
     <section className="card stack">
       <div className="section-header">
         <div>
-          <h2 className="section-title">User Usage Dashboard</h2>
+          <h2 className="section-title">
+            Usage &amp; Users{usage ? ` (${usage.summary.total_users})` : ""}
+          </h2>
           {usage && (
             <div className="muted meta-stat">
-              Updated {formatRelativeDate(usage.generated_at)}
+              Updated {formatLocalTime(usage.generated_at) || formatRelativeDate(usage.generated_at)}
             </div>
           )}
         </div>
@@ -157,16 +195,18 @@ export function UsageDashboard({ refreshToken }: UsageDashboardProps) {
             </div>
 
             <div className="usage-kpi-card">
-              <div className="usage-kpi-label">Jobs Today</div>
+              <div className="usage-kpi-label">Jobs Today (UTC)</div>
               <div className="usage-kpi-value">{usage.summary.jobs_today}</div>
               <div className="muted meta-stat">
-                Cap {usage.daily_job_limit}/user ·{" "}
                 {usage.summary.total_episodes_in_progress} running
+                {staleCount > 0 ? ` · ${staleCount} stale` : ""} · cap{" "}
+                {usage.daily_job_limit}/user
+                {quotaResetLabel ? ` · resets ${quotaResetLabel}` : ""}
               </div>
             </div>
 
             <div className="usage-kpi-card">
-              <div className="usage-kpi-label">Episodes Ready</div>
+              <div className="usage-kpi-label">Episodes (All-time)</div>
               <div className="usage-kpi-value">
                 {usage.summary.total_episodes_completed}
                 <span className="muted-inline">
@@ -175,13 +215,15 @@ export function UsageDashboard({ refreshToken }: UsageDashboardProps) {
                 </span>
               </div>
               <div className="muted meta-stat">
-                {usage.summary.total_episodes_failed} failed ·{" "}
+                {completed24h !== undefined ? `${completed24h} done (24h) · ` : ""}
+                {usage.summary.total_episodes_failed} failed
+                {failed24h > 0 ? ` (${failed24h} in 24h)` : ""} ·{" "}
                 {usage.summary.total_subscriptions} subs
               </div>
             </div>
 
             <div className="usage-kpi-card">
-              <div className="usage-kpi-label">Ads Cut</div>
+              <div className="usage-kpi-label">Ads Cut (All-time)</div>
               <div className="usage-kpi-value">
                 {formatTotalTime(usage.summary.total_ads_removed_seconds)}
               </div>
@@ -200,17 +242,19 @@ export function UsageDashboard({ refreshToken }: UsageDashboardProps) {
               placeholder="Filter users by email..."
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
-              aria-label="Filter usage by email"
+              aria-label="Filter users by email"
             />
             <select
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as UsageSortKey)}
-              aria-label="Sort usage list"
+              aria-label="Sort users"
             >
               <option value="active">Sort: Recently active</option>
-              <option value="jobs_today">Sort: Jobs today</option>
-              <option value="processed">Sort: Episodes processed</option>
+              <option value="jobs_today">Sort: Jobs today (UTC)</option>
+              <option value="processed">Sort: Processed</option>
               <option value="plays">Sort: Stream loads</option>
+              <option value="subs">Sort: Subscriptions</option>
+              <option value="flags">Sort: Flags</option>
               <option value="email">Sort: Email</option>
             </select>
           </div>
@@ -218,8 +262,63 @@ export function UsageDashboard({ refreshToken }: UsageDashboardProps) {
           {filteredUsers.length === 0 ? (
             <p className="muted">No matching users.</p>
           ) : (
-            <div className="list">
+            <div className="usage-table" role="table" aria-label="User usage and access">
+              <div className="usage-table-head" role="row">
+                <button
+                  type="button"
+                  className="usage-col-btn usage-col-left"
+                  onClick={() =>
+                    setSortBy(sortBy === "email" ? "active" : "email")
+                  }
+                >
+                  User{sortBy === "email" ? " ↑" : sortBy === "active" ? " (active ↓)" : ""}
+                </button>
+                <button
+                  type="button"
+                  className="usage-col-btn usage-col-right"
+                  title="UTC daily processing quota used"
+                  onClick={() => setSortBy("jobs_today")}
+                >
+                  Today{sortIndicator("jobs_today")}
+                </button>
+                <button
+                  type="button"
+                  className="usage-col-btn usage-col-right"
+                  title="Total episodes processed"
+                  onClick={() => setSortBy("processed")}
+                >
+                  Proc{sortIndicator("processed")}
+                </button>
+                <button
+                  type="button"
+                  className="usage-col-btn usage-col-right"
+                  title="Presigned audio stream URL loads"
+                  onClick={() => setSortBy("plays")}
+                >
+                  Plays{sortIndicator("plays")}
+                </button>
+                <button
+                  type="button"
+                  className="usage-col-btn usage-col-right"
+                  title="Podcast subscriptions"
+                  onClick={() => setSortBy("subs")}
+                >
+                  Subs{sortIndicator("subs")}
+                </button>
+                <button
+                  type="button"
+                  className="usage-col-btn usage-col-right"
+                  title="Open ad flags submitted"
+                  onClick={() => setSortBy("flags")}
+                >
+                  Flags{sortIndicator("flags")}
+                </button>
+                <span className="usage-col-label usage-col-right">Access</span>
+              </div>
+
               {filteredUsers.map((u) => {
+                const isSelf = u.user_id === currentUserId;
+                const isBusy = Boolean(busyUserIds[u.user_id]);
                 const pct =
                   u.daily_job_limit > 0
                     ? Math.min(100, (u.jobs_today / u.daily_job_limit) * 100)
@@ -230,66 +329,131 @@ export function UsageDashboard({ refreshToken }: UsageDashboardProps) {
                     : pct >= 75
                       ? "usage-quota-fill-warn"
                       : "";
+                const activeLabel = u.last_active_at
+                  ? formatRelativeDate(u.last_active_at)
+                  : "Never";
+
                 return (
-                  <div key={u.user_id} className="usage-user-card">
-                    <div className="row-between">
-                      <div className="sub-meta">
-                        <div className="sub-title">{u.email}</div>
-                        <div className="user-badges">
-                          <span className="badge badge-neutral">{u.role}</span>
-                          <span
-                            className={`badge ${
-                              u.status === "approved"
-                                ? "badge-ready"
-                                : "badge-error"
-                            }`}
-                          >
+                  <div
+                    key={u.user_id}
+                    className={`usage-table-row ${
+                      u.status === "revoked" ? "usage-table-row-revoked" : ""
+                    }`}
+                    role="row"
+                  >
+                    <div className="usage-cell-user" role="cell">
+                      <div className="usage-user-line">
+                        <span className="usage-user-email" title={u.email}>
+                          {u.email}
+                        </span>
+                        {u.role === "admin" && (
+                          <span className="badge badge-neutral badge-xs">
+                            admin
+                          </span>
+                        )}
+                        {u.status !== "approved" && (
+                          <span className="badge badge-error badge-xs">
                             {u.status}
                           </span>
-                          <span className="muted meta-stat">
-                            {u.last_active_at
-                              ? `Active ${formatRelativeDate(u.last_active_at)}`
-                              : "No activity yet"}
-                          </span>
-                        </div>
+                        )}
                       </div>
-                      <div className="usage-quota-summary">
-                        <span className="meta-stat">
-                          Today: <strong>{u.jobs_today}</strong> /{" "}
-                          {u.daily_job_limit}
-                        </span>
-                        <div
-                          className="usage-quota-bar"
-                          aria-label={`Daily quota ${u.jobs_today} of ${u.daily_job_limit}`}
-                        >
-                          <div
-                            className={`usage-quota-fill ${quotaTone}`}
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
+                      <div className="muted usage-user-sub">
+                        {u.last_active_at ? `Active ${activeLabel}` : "No activity yet"}
                       </div>
                     </div>
 
-                    <div className="usage-stats-row">
-                      <div className="usage-stat-item">
-                        <span className="muted">Subscriptions</span>
-                        <strong>{u.subscription_count}</strong>
-                      </div>
-                      <div className="usage-stat-item">
-                        <span className="muted">Processed</span>
-                        <strong>{u.episodes_processed_count}</strong>
-                      </div>
+                    <div
+                      className="usage-cell-quota"
+                      role="cell"
+                      title={`UTC daily quota: ${u.jobs_today} of ${u.daily_job_limit}`}
+                    >
+                      <span className="usage-num">
+                        <strong>{u.jobs_today}</strong>/{u.daily_job_limit}
+                      </span>
                       <div
-                        className="usage-stat-item"
-                        title="Presigned audio stream URL requests"
+                        className="usage-quota-bar usage-quota-bar-sm"
+                        aria-label={`Daily quota ${u.jobs_today} of ${u.daily_job_limit}`}
                       >
-                        <span className="muted">Stream loads</span>
-                        <strong>{u.audio_plays_count}</strong>
+                        <div
+                          className={`usage-quota-fill ${quotaTone}`}
+                          style={{ width: `${pct}%` }}
+                        />
                       </div>
-                      <div className="usage-stat-item">
-                        <span className="muted">Flags</span>
-                        <strong>{u.flags_submitted_count}</strong>
-                      </div>
+                    </div>
+
+                    <div className="usage-cell-num" role="cell" title="Episodes processed">
+                      <span className="usage-num">{u.episodes_processed_count}</span>
+                    </div>
+
+                    <div
+                      className="usage-cell-num"
+                      role="cell"
+                      title="Audio stream loads"
+                    >
+                      <span className="usage-num">{u.audio_plays_count}</span>
+                    </div>
+
+                    <div className="usage-cell-num" role="cell" title="Subscriptions">
+                      <span className="usage-num">{u.subscription_count}</span>
+                    </div>
+
+                    <div className="usage-cell-num" role="cell" title="Open ad flags">
+                      <span
+                        className={`usage-num ${
+                          u.flags_submitted_count === 0 ? "muted" : ""
+                        }`}
+                      >
+                        {u.flags_submitted_count}
+                      </span>
+                    </div>
+
+                    <div className="usage-cell-mobile-stats" aria-hidden="true">
+                      <span>
+                        Today <strong>{u.jobs_today}/{u.daily_job_limit}</strong>
+                      </span>
+                      <span>·</span>
+                      <span>{u.episodes_processed_count} proc</span>
+                      <span>·</span>
+                      <span>{u.audio_plays_count} plays</span>
+                      <span>·</span>
+                      <span>{u.subscription_count} subs</span>
+                      {u.flags_submitted_count > 0 && (
+                        <>
+                          <span>·</span>
+                          <span>{u.flags_submitted_count} flags</span>
+                        </>
+                      )}
+                    </div>
+
+                    <div className="usage-cell-action" role="cell">
+                      {u.status !== "approved" ? (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          disabled={isBusy}
+                          onClick={() =>
+                            void onUserStatusAction(u.user_id, "approve")
+                          }
+                        >
+                          {isBusy ? "..." : "Approve"}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          disabled={isBusy || isSelf}
+                          title={
+                            isSelf
+                              ? "Cannot revoke your own account"
+                              : "Revoke access"
+                          }
+                          onClick={() =>
+                            void onUserStatusAction(u.user_id, "revoke")
+                          }
+                        >
+                          {isBusy ? "..." : "Revoke"}
+                        </button>
+                      )}
                     </div>
                   </div>
                 );

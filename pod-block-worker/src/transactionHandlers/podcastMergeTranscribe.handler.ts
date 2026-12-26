@@ -294,7 +294,8 @@ export const mergeChunkTranscriptions = async (
                 { episode_guid: episodeId },
                 {
                     extraction_status: transactionStatus.Error,
-                    error_message: error instanceof Error ? error.message : String(error)
+                    error_message: error instanceof Error ? error.message : String(error),
+                    updated_at: new Date().toISOString(),
                 }
             );
         } catch (dbError) {

@@ -103,7 +103,10 @@ export const removeEpisodeAds = async (
 
         await episodeDb.updateFields(
             { episode_guid: episodeId },
-            { extraction_status: transactionStatus.RemovingAds }
+            {
+                extraction_status: transactionStatus.RemovingAds,
+                updated_at: new Date().toISOString(),
+            }
         );
 
         let adIntervals: AdInterval[];
@@ -203,6 +206,7 @@ export const removeEpisodeAds = async (
                     extraction_status: transactionStatus.Error,
                     error_message:
                         error instanceof Error ? error.message : String(error),
+                    updated_at: new Date().toISOString(),
                 }
             );
         } catch (dbError) {

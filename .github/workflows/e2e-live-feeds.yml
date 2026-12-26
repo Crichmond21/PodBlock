@@ -6,7 +6,16 @@ on:
       - main
       - master
     paths:
-      - 'pod-block-worker/src/**'
+      - 'pod-block-worker/src/restHandlers/registry.handler.ts'
+      - 'pod-block-worker/src/restHandlers/me.handler.ts'
+      - 'pod-block-worker/src/restHandlers/episodes.handler.ts'
+      - 'pod-block-worker/src/transactionHandlers/**'
+      - 'pod-block-worker/src/utils/urlValidator.ts'
+      - 'pod-block-worker/src/utils/episodeId.ts'
+      - 'pod-block-worker/src/utils/audioChunker.ts'
+      - 'pod-block-worker/src/utils/adExtractor.ts'
+      - 'pod-block-worker/src/utils/audioStitcher.ts'
+      - 'pod-block-worker/src/__e2e__/**'
       - 'pod-block-worker/package*.json'
       - '.github/workflows/e2e-live-feeds.yml'
   schedule:

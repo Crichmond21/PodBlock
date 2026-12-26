@@ -61,10 +61,12 @@ export function formatRelativeDate(isoDate: string): string {
   const date = new Date(ms);
   const diffMs = Date.now() - ms;
   if (diffMs < 0 && diffMs > -5 * 60_000) return "Just now";
+  const diffMins = Math.floor(diffMs / 60_000);
   const diffHours = Math.floor(diffMs / 3_600_000);
   const diffDays = Math.floor(diffMs / 86_400_000);
 
-  if (diffHours < 1 && diffMs >= 0) return "Just now";
+  if (diffMins < 1 && diffMs >= 0) return "Just now";
+  if (diffMins < 60 && diffMs >= 0) return `${diffMins}m ago`;
   if (diffHours < 24 && diffMs >= 0) return `${diffHours}h ago`;
   if (diffDays < 7 && diffMs >= 0) return `${diffDays}d ago`;
 
@@ -72,6 +74,15 @@ export function formatRelativeDate(isoDate: string): string {
     month: "short",
     day: "numeric",
     year: date.getFullYear() !== new Date().getFullYear() ? "numeric" : undefined,
+  });
+}
+
+export function formatLocalTime(isoDate: string): string {
+  const ms = Date.parse(isoDate);
+  if (Number.isNaN(ms)) return "";
+  return new Date(ms).toLocaleTimeString(undefined, {
+    hour: "numeric",
+    minute: "2-digit",
   });
 }
 
