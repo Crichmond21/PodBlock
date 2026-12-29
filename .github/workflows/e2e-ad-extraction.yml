@@ -1,0 +1,54 @@
+name: Ad Extraction E2E
+
+on:
+  pull_request:
+    branches:
+      - main
+      - master
+    paths:
+      - 'pod-block-worker/src/utils/adExtractor.ts'
+      - 'pod-block-worker/src/__e2e__/adExtraction.e2e.ts'
+      - 'pod-block-worker/package*.json'
+      - '.github/workflows/e2e-ad-extraction.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ad-extraction-e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  ad-extraction-e2e:
+    name: Live Bedrock Ad Extraction E2E
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./pod-block-worker
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: 'pod-block-worker/package-lock.json'
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run live Bedrock ad extraction E2E tests
+        run: npm run test:e2e:ads

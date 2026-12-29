@@ -8,7 +8,11 @@ import { SQSClient, SendMessageCommand } from "@aws-sdk/client-sqs"
 import { SQSRecord } from "aws-lambda"
 import { DynamoDBHandler } from "../utils/dynamoDBHandler"
 import { Episode } from "../types/episode"
-import { sqsHandler, transactionStatus } from "../utils/transactionHandler"
+import {
+    hasStageAlreadyCompleted,
+    sqsHandler,
+    transactionStatus,
+} from "../utils/transactionHandler"
 import {
     mergeTranscriptions,
     NormalizedTranscription,
@@ -51,7 +55,8 @@ export interface MergeTranscriptionOutput {
 export interface MergeTranscribeDeps {
     s3Client?: Pick<S3Client, "send">;
     sqsClient?: Pick<SQSClient, "send">;
-    episodeDb?: Pick<DynamoDBHandler<typeof Episode>, "updateFields">;
+    episodeDb?: Pick<DynamoDBHandler<typeof Episode>, "updateFields"> &
+        Partial<Pick<DynamoDBHandler<typeof Episode>, "read">>;
     queueUrl?: string;
 }
 
@@ -128,8 +133,37 @@ export const mergeChunkTranscriptions = async (
     const s3 = deps.s3Client ?? s3Client;
     const sqs = deps.sqsClient ?? sqsClient;
     const db = deps.episodeDb ?? episodeDb;
+    let statusAdvanced = false;
+    let dispatchedDownstream = false;
 
     try {
+        if (db.read) {
+            const existing = await db.read({ episode_guid: episodeId });
+            if (
+                existing &&
+                hasStageAlreadyCompleted(
+                    existing.extraction_status,
+                    transactionStatus.Succeess
+                )
+            ) {
+                const finalKey =
+                    existing.transcription_s3_path ??
+                    `${s3KeyPrefix}/transcription.json`;
+                console.log(
+                    `[${episodeId}] Episode already at status=${existing.extraction_status}; skipping duplicate MergeTranscription delivery`
+                );
+                return {
+                    episodeId,
+                    podcastId,
+                    s3KeyPrefix,
+                    finalTranscriptionKey: finalKey,
+                    transcriptionPreview: "",
+                    totalChunks,
+                    deletedChunksCount: 0,
+                };
+            }
+        }
+
         console.log(`[${episodeId}] Starting merge transcription for ${totalChunks} chunks`);
 
         const durationByIndex = new Map<number, number | undefined>(
@@ -210,6 +244,11 @@ export const mergeChunkTranscriptions = async (
 
         console.log(`[${episodeId}] Final transcription uploaded successfully`);
 
+        const queueUrl = deps.queueUrl ?? process.env.QUEUE_URL;
+        if (!queueUrl) {
+            throw new Error("QUEUE_URL environment variable not set");
+        }
+
         // Step 4: Update Episode in DynamoDB with completion status
         console.log(`[${episodeId}] Updating DynamoDB with completion status`);
         const now = new Date().toISOString();
@@ -223,13 +262,9 @@ export const mergeChunkTranscriptions = async (
             },
             ["error_message"]
         );
+        statusAdvanced = true;
 
         // Step 5: Dispatch Podcast:ExtractAds to identify ad intervals
-        const queueUrl = deps.queueUrl ?? process.env.QUEUE_URL;
-        if (!queueUrl) {
-            throw new Error("QUEUE_URL environment variable not set");
-        }
-
         console.log(`[${episodeId}] Dispatching Podcast:ExtractAds`);
         await sqs.send(
             new SendMessageCommand({
@@ -251,6 +286,7 @@ export const mergeChunkTranscriptions = async (
                 }
             })
         );
+        dispatchedDownstream = true;
 
         // Step 6: Best-effort cleanup of intermediate WAV chunks (~60% S3 footprint reduction)
         let deletedChunksCount = 0;
@@ -288,18 +324,22 @@ export const mergeChunkTranscriptions = async (
     } catch (error) {
         console.error(`[${episodeId}] Error merging transcriptions:`, error);
         
-        // Update Episode with error status
+        // Record error_message without prematurely setting extraction_status=Error so SQS
+        // retries cleanly; entries/dlq.ts marks extraction_status=Error if all retries exhaust.
+        // If SQS dispatch failed after advancing status, revert to Transcribing so retry runs.
         try {
             await db.updateFields(
                 { episode_guid: episodeId },
                 {
-                    extraction_status: transactionStatus.Error,
+                    ...(statusAdvanced && !dispatchedDownstream
+                        ? { extraction_status: transactionStatus.Transcribing }
+                        : {}),
                     error_message: error instanceof Error ? error.message : String(error),
                     updated_at: new Date().toISOString(),
                 }
             );
         } catch (dbError) {
-            console.error(`[${episodeId}] Failed to update error status in DynamoDB:`, dbError);
+            console.error(`[${episodeId}] Failed to record error_message in DynamoDB:`, dbError);
         }
 
         throw error;

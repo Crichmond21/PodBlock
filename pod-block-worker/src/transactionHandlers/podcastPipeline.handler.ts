@@ -1,6 +1,10 @@
 import { SQSRecord } from "aws-lambda"
 import { Episode } from "../types/episode"
-import { sqsHandler, transactionStatus } from "../utils/transactionHandler"
+import {
+    hasStageAlreadyCompleted,
+    sqsHandler,
+    transactionStatus,
+} from "../utils/transactionHandler"
 import { DynamoDBHandler } from "../utils/dynamoDBHandler"
 import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3"
 import { SQSClient, SendMessageCommand } from "@aws-sdk/client-sqs"
@@ -37,10 +41,24 @@ const PodcastPipelineHandlerDef: sqsHandler = {
         const podcastId = episodeData.podcast_id;
 
         let pipelineResult: PipelineResult | null = null;
+        let statusAdvanced = false;
+        let dispatchedDownstream = false;
 
         try {
             // Update status to processing (ensure item exists on legacy callers, otherwise partial update)
             const existingEpisode = await episodeDb.read({ episode_guid: episodeId });
+            if (
+                existingEpisode &&
+                hasStageAlreadyCompleted(
+                    existingEpisode.extraction_status,
+                    transactionStatus.Transcribing
+                )
+            ) {
+                console.log(
+                    `[${episodeId}] Episode already at status=${existingEpisode.extraction_status}; skipping duplicate Podcast:Published delivery`
+                );
+                return { id: episodeId, status: existingEpisode.extraction_status };
+            }
             const now = new Date().toISOString();
             if (existingEpisode) {
                 await episodeDb.updateFields(
@@ -139,6 +157,11 @@ const PodcastPipelineHandlerDef: sqsHandler = {
                 totalChunks: chunkingResult.totalChunks
             };
 
+            const queueUrl = process.env.QUEUE_URL;
+            if (!queueUrl) {
+                throw new Error("QUEUE_URL environment variable not set");
+            }
+
             // Update status to awaiting transcription
             await episodeDb.updateFields(
                 { episode_guid: episodeId },
@@ -151,12 +174,7 @@ const PodcastPipelineHandlerDef: sqsHandler = {
                 },
                 ["completed_chunk_indices"]
             );
-
-            // Trigger chunk transcriptions via SQS
-            const queueUrl = process.env.QUEUE_URL;
-            if (!queueUrl) {
-                throw new Error("QUEUE_URL environment variable not set");
-            }
+            statusAdvanced = true;
 
             console.log(`[${episodeId}] Sending ${chunkingResult.totalChunks} chunk transcription messages to SQS`);
             
@@ -180,6 +198,7 @@ const PodcastPipelineHandlerDef: sqsHandler = {
                     }
                 }));
             }
+            dispatchedDownstream = true;
 
             console.log(`[${episodeId}] Pipeline completed successfully`);
             return { id: episodeId, status: transactionStatus.Transcribing };
@@ -187,17 +206,23 @@ const PodcastPipelineHandlerDef: sqsHandler = {
         } catch (error) {
             console.error(`[${episodeId}] Error in PodcastPipelineHandler:`, error);
             
+            // Record error_message without prematurely setting extraction_status=Error so SQS
+            // retries cleanly; entries/dlq.ts marks extraction_status=Error if all retries exhaust.
+            // If SQS fan-out failed after advancing status to Transcribing, revert to Processing
+            // so the retry is not skipped by the idempotency guard.
             try {
                 await episodeDb.updateFields(
                     { episode_guid: episodeId },
                     {
-                        extraction_status: transactionStatus.Error,
+                        ...(statusAdvanced && !dispatchedDownstream
+                            ? { extraction_status: transactionStatus.Processing }
+                            : {}),
                         error_message: error instanceof Error ? error.message : String(error),
                         updated_at: new Date().toISOString()
                     }
                 );
             } catch (dbError) {
-                console.error(`[${episodeId}] Failed to update error status in DynamoDB:`, dbError);
+                console.error(`[${episodeId}] Failed to update error_message in DynamoDB:`, dbError);
             }
 
             return { id: episodeId, status: transactionStatus.Error };
