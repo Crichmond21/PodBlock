@@ -247,8 +247,8 @@ function formatTranscriptLines(segments: TranscriptionSegment[]): string[] {
  */
 export function buildTranscriptWindows(
     transcription: NormalizedTranscription,
-    maxWindowChars: number = 18_000,
-    overlapSegments: number = 45
+    maxWindowChars: number = 12_000,
+    overlapSegments: number = 35
 ): {
     windows: TranscriptWindow[];
     segmentsById: Map<number, TranscriptionSegment>;
@@ -1024,8 +1024,8 @@ export async function extractAdIntervals(
         options.refinementModelId ||
         process.env.AD_REFINEMENT_MODEL_ID ||
         DEFAULT_AD_REFINEMENT_MODEL_ID;
-    const maxWindowChars = options.maxWindowChars ?? 18_000;
-    const overlapSegments = options.overlapSegments ?? 45;
+    const maxWindowChars = options.maxWindowChars ?? 12_000;
+    const overlapSegments = options.overlapSegments ?? 35;
     const maxAttemptsPerWindow = options.maxAttemptsPerWindow ?? 3;
     const refineBoundaries = options.refineBoundaries ?? true;
     const client = options.client ?? new BedrockRuntimeClient({});
@@ -1146,8 +1146,8 @@ export async function extractAdIntervals(
                 ? Math.max(pod.endSeconds + 5, next.startSeconds - 2)
                 : Number.POSITIVE_INFINITY;
 
-            const sliceStart = Math.max(0, minStart, pod.startSeconds - 45);
-            const sliceEnd = Math.min(maxEnd, pod.endSeconds + 45);
+            const sliceStart = Math.max(0, minStart, pod.startSeconds - 60);
+            const sliceEnd = Math.min(maxEnd, pod.endSeconds + 90);
             const windowSegments = orderedSegments.filter(
                 (s) => s.end >= sliceStart && s.start <= sliceEnd
             );

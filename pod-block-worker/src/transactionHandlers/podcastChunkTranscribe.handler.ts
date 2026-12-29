@@ -24,6 +24,7 @@ const ASSETS_BUCKET = "pod-block-transcription-assets";
 
 export const DEFAULT_WHISPER_BEAM_SIZE = 1;
 export const DEFAULT_WHISPER_BEST_OF = 1;
+export const DEFAULT_WHISPER_MAX_LEN = 120;
 export const DEFAULT_WHISPER_MODEL_FILE = "ggml-small.en-tdrz.bin";
 const FALLBACK_WHISPER_MODEL_FILE = "ggml-base.en.bin";
 
@@ -33,17 +34,27 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
     return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function parseNonNegativeInt(raw: string | undefined, fallback: number): number {
+    if (raw === undefined || raw.trim() === "") return fallback;
+    const parsed = Number.parseInt(raw.trim(), 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
 export interface WhisperCliArgsOptions {
     beamSize?: number;
     bestOf?: number;
     language?: string;
     tinydiarize?: boolean;
+    maxLen?: number;
+    splitOnWord?: boolean;
 }
 
 /**
  * Builds whisper-cli arguments with anti-loop context suppression (`-mc 0 -sns`),
- * greedy decoding (`-bs 1 -bo 1`), and optional tinydiarize (`-tdrz`) speaker-turn
- * detection when using a `*-tdrz*` model.
+ * greedy decoding (`-bs 1 -bo 1`), word-boundary segment wrapping (`-ml 120 -sow` so
+ * tinydiarize monologues do not collapse into 30s segments and instead receive acoustic
+ * token-level timestamps), and optional tinydiarize (`-tdrz`) speaker-turn detection
+ * when using a `*-tdrz*` model.
  */
 export function buildWhisperCliArgs(
     modelPath: string,
@@ -56,6 +67,10 @@ export function buildWhisperCliArgs(
     const bestOf =
         options.bestOf ??
         parsePositiveInt(process.env.WHISPER_BEST_OF, DEFAULT_WHISPER_BEST_OF);
+    const maxLen =
+        options.maxLen ??
+        parseNonNegativeInt(process.env.WHISPER_MAX_LEN, DEFAULT_WHISPER_MAX_LEN);
+    const splitOnWord = options.splitOnWord ?? true;
     const language = options.language ?? "en";
     const envTdrzDisabled = process.env.WHISPER_TINYDIARIZE?.trim().toLowerCase() === "false";
     const tinydiarize =
@@ -70,6 +85,7 @@ export function buildWhisperCliArgs(
         String(beamSize),
         "-bo",
         String(bestOf),
+        ...(maxLen > 0 ? ["-ml", String(maxLen), ...(splitOnWord ? ["-sow"] : [])] : []),
         ...(tinydiarize ? ["-tdrz"] : []),
         "-l",
         language,
@@ -216,8 +232,9 @@ export const transcribeChunk = async (
         const whisperBin = resolveWhisper();
         if (whisperBin) {
             const args = buildWhisperCliArgs(whisperBin.modelPath, tempWavPath);
+            const flagSummary = args.slice(0, Math.max(0, args.indexOf("-m"))).join(" ");
             console.log(
-                `[${episodeId}:chunk${chunkIndex}] Starting whisper-cli (${args.slice(0, 8).join(" ")})`
+                `[${episodeId}:chunk${chunkIndex}] Starting whisper-cli (${flagSummary})`
             );
             await runWhisperCli(whisperBin.binPath, args);
         } else if (deps.runNodeWhisper) {
