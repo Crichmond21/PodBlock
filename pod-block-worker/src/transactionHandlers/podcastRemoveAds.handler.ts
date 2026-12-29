@@ -18,7 +18,11 @@ import {
     stitchCleanAudio,
 } from "../utils/audioStitcher";
 import { DynamoDBHandler } from "../utils/dynamoDBHandler";
-import { sqsHandler, transactionStatus } from "../utils/transactionHandler";
+import {
+    hasStageAlreadyCompleted,
+    sqsHandler,
+    transactionStatus,
+} from "../utils/transactionHandler";
 
 const s3Client = new S3Client({});
 const episodeDb = new DynamoDBHandler(Episode, "PodBlock-Episode");
@@ -45,8 +49,21 @@ export interface RemoveAdsOutput {
     keptSegments: AudioKeepSegment[];
 }
 
-async function downloadS3ToFile(key: string, destPath: string): Promise<void> {
-    const response = await s3Client.send(
+export interface RemoveAdsDeps {
+    s3Client?: Pick<S3Client, "send">;
+    episodeDb?: Pick<DynamoDBHandler<typeof Episode>, "read" | "updateFields">;
+    probeDurationFn?: typeof probeAudioDurationSeconds;
+    snapSilenceFn?: typeof snapAdIntervalsToSilence;
+    stitchFn?: typeof stitchCleanAudio;
+    tmpDir?: string;
+}
+
+async function downloadS3ToFile(
+    s3: Pick<S3Client, "send">,
+    key: string,
+    destPath: string
+): Promise<void> {
+    const response = await s3.send(
         new GetObjectCommand({
             Bucket: ASSETS_BUCKET,
             Key: key,
@@ -64,8 +81,8 @@ async function downloadS3ToFile(key: string, destPath: string): Promise<void> {
     });
 }
 
-async function readS3Json(key: string): Promise<any> {
-    const response = await s3Client.send(
+async function readS3Json(s3: Pick<S3Client, "send">, key: string): Promise<any> {
+    const response = await s3.send(
         new GetObjectCommand({
             Bucket: ASSETS_BUCKET,
             Key: key,
@@ -89,20 +106,54 @@ async function readS3Json(key: string): Promise<any> {
  * Triggered via SQS event "Podcast:RemoveAds".
  */
 export const removeEpisodeAds = async (
-    input: RemoveAdsInput
+    input: RemoveAdsInput,
+    deps: RemoveAdsDeps = {}
 ): Promise<RemoveAdsOutput> => {
     const { episodeId, podcastId, s3KeyPrefix } = input;
     const audioS3Key = input.audioS3Key ?? `${s3KeyPrefix}/audio.mp3`;
     const adIntervalsS3Key =
         input.adIntervalsS3Key ?? `${s3KeyPrefix}/ad_intervals.json`;
 
-    const tempInputPath = path.join("/tmp", `${episodeId}_input.mp3`);
-    const tempOutputPath = path.join("/tmp", `${episodeId}_clean.mp3`);
+    const s3 = deps.s3Client ?? s3Client;
+    const db = deps.episodeDb ?? episodeDb;
+    const probeFn = deps.probeDurationFn ?? probeAudioDurationSeconds;
+    const snapFn = deps.snapSilenceFn ?? snapAdIntervalsToSilence;
+    const stitchFn = deps.stitchFn ?? stitchCleanAudio;
+    const tmpDir = deps.tmpDir ?? "/tmp";
+
+    const tempInputPath = path.join(tmpDir, `${episodeId}_input.mp3`);
+    const tempOutputPath = path.join(tmpDir, `${episodeId}_clean.mp3`);
 
     try {
+        const existing = await db.read({ episode_guid: episodeId });
+        if (
+            existing &&
+            hasStageAlreadyCompleted(
+                existing.extraction_status,
+                transactionStatus.Completed
+            )
+        ) {
+            console.log(
+                `[${episodeId}] Episode already Completed; skipping duplicate RemoveAds delivery`
+            );
+            const cleanDur = existing.clean_audio_duration_seconds ?? 0;
+            const removedDur = existing.ads_removed_seconds ?? 0;
+            return {
+                episodeId,
+                podcastId,
+                cleanAudioS3Key:
+                    existing.clean_audio_s3_path ??
+                    `${s3KeyPrefix}/clean_audio.mp3`,
+                originalDurationSeconds: cleanDur + removedDur,
+                cleanDurationSeconds: cleanDur,
+                adsRemovedSeconds: removedDur,
+                keptSegments: existing.kept_audio_segments ?? [],
+            };
+        }
+
         console.log(`[${episodeId}] Starting ad removal & audio stitching`);
 
-        await episodeDb.updateFields(
+        await db.updateFields(
             { episode_guid: episodeId },
             {
                 extraction_status: transactionStatus.RemovingAds,
@@ -114,16 +165,16 @@ export const removeEpisodeAds = async (
         if (input.adIntervals) {
             adIntervals = input.adIntervals;
         } else {
-            const adFile = await readS3Json(adIntervalsS3Key);
+            const adFile = await readS3Json(s3, adIntervalsS3Key);
             adIntervals = z.array(AdIntervalSchema).parse(adFile.ad_intervals);
         }
 
         console.log(
             `[${episodeId}] Downloading ${audioS3Key} (${adIntervals.length} ad interval(s) to cut)`
         );
-        await downloadS3ToFile(audioS3Key, tempInputPath);
+        await downloadS3ToFile(s3, audioS3Key, tempInputPath);
 
-        const originalDurationSeconds = await probeAudioDurationSeconds(tempInputPath);
+        const originalDurationSeconds = await probeFn(tempInputPath);
         const minConfidence =
             (process.env.AD_REMOVAL_MIN_CONFIDENCE as
                 | "high"
@@ -133,7 +184,10 @@ export const removeEpisodeAds = async (
 
         let speechSegments: SpeechSegmentBound[] | undefined;
         try {
-            const transcription = await readS3Json(`${s3KeyPrefix}/transcription.json`);
+            const transcription = await readS3Json(
+                s3,
+                `${s3KeyPrefix}/transcription.json`
+            );
             if (Array.isArray(transcription?.segments)) {
                 speechSegments = transcription.segments
                     .filter(
@@ -151,7 +205,7 @@ export const removeEpisodeAds = async (
             // Optional: fall back cleanly to standard silence snapping if transcript is unavailable
         }
 
-        const snappedIntervals = await snapAdIntervalsToSilence(
+        const snappedIntervals = await snapFn(
             tempInputPath,
             originalDurationSeconds,
             adIntervals,
@@ -167,14 +221,14 @@ export const removeEpisodeAds = async (
             `[${episodeId}] Stitching ${keepSegments.length} segment(s): keeping ${keptDurationSeconds}s, removing ${removedDurationSeconds}s of ${originalDurationSeconds}s`
         );
 
-        await stitchCleanAudio(
+        await stitchFn(
             tempInputPath,
             tempOutputPath,
             keepSegments,
             originalDurationSeconds
         );
 
-        const actualCleanDuration = await probeAudioDurationSeconds(tempOutputPath);
+        const actualCleanDuration = await probeFn(tempOutputPath);
         const outputStats = fs.statSync(tempOutputPath);
         const cleanAudioS3Key = `${s3KeyPrefix}/clean_audio.mp3`;
 
@@ -182,7 +236,7 @@ export const removeEpisodeAds = async (
             `[${episodeId}] Uploading ${cleanAudioS3Key} (${(outputStats.size / 1024 / 1024).toFixed(2)}MB, ${actualCleanDuration}s)`
         );
 
-        await s3Client.send(
+        await s3.send(
             new PutObjectCommand({
                 Bucket: ASSETS_BUCKET,
                 Key: cleanAudioS3Key,
@@ -193,7 +247,7 @@ export const removeEpisodeAds = async (
         );
 
         const now = new Date().toISOString();
-        await episodeDb.updateFields(
+        await db.updateFields(
             { episode_guid: episodeId },
             {
                 extraction_status: transactionStatus.Completed,
@@ -220,11 +274,12 @@ export const removeEpisodeAds = async (
         };
     } catch (error) {
         console.error(`[${episodeId}] Error removing ads from audio:`, error);
+        // Record error_message without prematurely flipping extraction_status=Error so SQS
+        // retries cleanly; dlq.ts marks extraction_status=Error if all retries exhaust.
         try {
-            await episodeDb.updateFields(
+            await db.updateFields(
                 { episode_guid: episodeId },
                 {
-                    extraction_status: transactionStatus.Error,
                     error_message:
                         error instanceof Error ? error.message : String(error),
                     updated_at: new Date().toISOString(),
@@ -232,7 +287,7 @@ export const removeEpisodeAds = async (
             );
         } catch (dbError) {
             console.error(
-                `[${episodeId}] Failed to update error status in DynamoDB:`,
+                `[${episodeId}] Failed to record error_message in DynamoDB:`,
                 dbError
             );
         }

@@ -26,6 +26,7 @@ function makeReadable(content: string | Buffer): Readable {
 describe("podcastChunkTranscribe greedy decoding", () => {
     const oldBeam = process.env.WHISPER_BEAM_SIZE;
     const oldBestOf = process.env.WHISPER_BEST_OF;
+    const oldMaxLen = process.env.WHISPER_MAX_LEN;
 
     afterEach(() => {
         if (oldBeam === undefined) delete process.env.WHISPER_BEAM_SIZE;
@@ -33,11 +34,15 @@ describe("podcastChunkTranscribe greedy decoding", () => {
 
         if (oldBestOf === undefined) delete process.env.WHISPER_BEST_OF;
         else process.env.WHISPER_BEST_OF = oldBestOf;
+
+        if (oldMaxLen === undefined) delete process.env.WHISPER_MAX_LEN;
+        else process.env.WHISPER_MAX_LEN = oldMaxLen;
     });
 
-    it("defaults whisper-cli arguments to greedy decoding (-bs 1 -bo 1)", () => {
+    it("defaults whisper-cli arguments to greedy decoding (-bs 1 -bo 1) with word-boundary segment wrapping (-ml 120 -sow)", () => {
         delete process.env.WHISPER_BEAM_SIZE;
         delete process.env.WHISPER_BEST_OF;
+        delete process.env.WHISPER_MAX_LEN;
 
         expect(buildWhisperCliArgs("/models/base.en.bin", "/tmp/c0.wav")).toEqual([
             "-mc",
@@ -47,6 +52,9 @@ describe("podcastChunkTranscribe greedy decoding", () => {
             "1",
             "-bo",
             "1",
+            "-ml",
+            "120",
+            "-sow",
             "-l",
             "en",
             "-oj",
@@ -73,6 +81,23 @@ describe("podcastChunkTranscribe greedy decoding", () => {
             "-bo",
             "1",
         ]);
+    });
+
+    it("respects WHISPER_MAX_LEN env overrides, disables wrapping on 0, and ignores invalid values", () => {
+        process.env.WHISPER_MAX_LEN = "200";
+        expect(buildWhisperCliArgs("/m.bin", "/f.wav")).toEqual(
+            expect.arrayContaining(["-ml", "200", "-sow"])
+        );
+
+        process.env.WHISPER_MAX_LEN = "0";
+        const disabledArgs = buildWhisperCliArgs("/m.bin", "/f.wav");
+        expect(disabledArgs).not.toContain("-ml");
+        expect(disabledArgs).not.toContain("-sow");
+
+        process.env.WHISPER_MAX_LEN = "-5";
+        expect(buildWhisperCliArgs("/m.bin", "/f.wav")).toEqual(
+            expect.arrayContaining(["-ml", "120", "-sow"])
+        );
     });
 
     it("auto-enables -tdrz for tinydiarize models and respects WHISPER_TINYDIARIZE=false", () => {
@@ -168,6 +193,9 @@ describe("podcastChunkTranscribe greedy decoding", () => {
                     "1",
                     "-bo",
                     "1",
+                    "-ml",
+                    "120",
+                    "-sow",
                     "-l",
                     "en",
                     "-oj",
@@ -394,6 +422,7 @@ describe("consumer arm64 & S3 cleanup configuration", () => {
     it("configures consumer Lambda for arm64, greedy decoding, and s3:DeleteObject", () => {
         const sls = fs.readFileSync(path.join(workerRoot, "serverless.yml"), "utf-8");
         expect(sls).toMatch(/consumer:[\s\S]*?architecture:\s*arm64/);
+        expect(sls).toContain("WHISPER_MAX_LEN: ${env:WHISPER_MAX_LEN, '120'}");
         expect(sls).toContain("WHISPER_BEAM_SIZE: ${env:WHISPER_BEAM_SIZE, '1'}");
         expect(sls).toContain("WHISPER_BEST_OF: ${env:WHISPER_BEST_OF, '1'}");
         expect(sls).toMatch(/ConsumerServiceRole:[\s\S]*?-\s*s3:DeleteObject/);

@@ -10,7 +10,11 @@ import {
 } from "../utils/adExtractor";
 import { normalizeWhisperOutput } from "../utils/audioChunker";
 import { DynamoDBHandler } from "../utils/dynamoDBHandler";
-import { sqsHandler, transactionStatus } from "../utils/transactionHandler";
+import {
+    hasStageAlreadyCompleted,
+    sqsHandler,
+    transactionStatus,
+} from "../utils/transactionHandler";
 
 const s3Client = new S3Client({});
 const sqsClient = new SQSClient({});
@@ -47,22 +51,64 @@ async function readStreamToString(stream: Readable): Promise<string> {
     return chunks.join("");
 }
 
+export interface ExtractAdsDeps {
+    s3Client?: Pick<S3Client, "send">;
+    sqsClient?: Pick<SQSClient, "send">;
+    episodeDb?: Pick<DynamoDBHandler<typeof Episode>, "read" | "updateFields">;
+    extractAdsFn?: typeof extractAdIntervals;
+    queueUrl?: string;
+}
+
 /**
  * Extracts advertisement intervals from a completed episode transcription using
  * AWS Bedrock Converse with strict schema enforcement and stores them in S3 + DynamoDB.
  * Triggered via SQS event "Podcast:ExtractAds".
  */
 export const extractEpisodeAds = async (
-    input: ExtractAdsInput
+    input: ExtractAdsInput,
+    deps: ExtractAdsDeps = {}
 ): Promise<ExtractAdsOutput> => {
     const { episodeId, podcastId, s3KeyPrefix, durationSeconds } = input;
     const transcriptionS3Key =
         input.transcriptionS3Key ?? `${s3KeyPrefix}/transcription.json`;
+    const s3 = deps.s3Client ?? s3Client;
+    const sqs = deps.sqsClient ?? sqsClient;
+    const db = deps.episodeDb ?? episodeDb;
+    const extractFn = deps.extractAdsFn ?? extractAdIntervals;
+    let statusAdvanced = false;
+    let dispatchedDownstream = false;
 
     try {
+        const episode = await db.read({ episode_guid: episodeId });
+        if (
+            episode &&
+            hasStageAlreadyCompleted(
+                episode.extraction_status,
+                transactionStatus.AdsExtracted
+            )
+        ) {
+            console.log(
+                `[${episodeId}] Episode already at status=${episode.extraction_status}; skipping duplicate ExtractAds delivery`
+            );
+            return {
+                episodeId,
+                podcastId,
+                adIntervalsS3Key:
+                    episode.ad_intervals_s3_path ??
+                    `${s3KeyPrefix}/ad_intervals.json`,
+                adIntervals: episode.ad_intervals ?? [],
+                modelId: episode.ad_extraction_model ?? "cached",
+                windowsProcessed: 0,
+                usage: episode.ad_extraction_usage ?? {
+                    inputTokens: 0,
+                    outputTokens: 0,
+                },
+            };
+        }
+
         console.log(`[${episodeId}] Starting ad extraction from ${transcriptionS3Key}`);
 
-        await episodeDb.updateFields(
+        await db.updateFields(
             { episode_guid: episodeId },
             {
                 extraction_status: transactionStatus.ExtractingAds,
@@ -70,9 +116,7 @@ export const extractEpisodeAds = async (
             }
         );
 
-        const episode = await episodeDb.read({ episode_guid: episodeId });
-
-        const s3Response = await s3Client.send(
+        const s3Response = await s3.send(
             new GetObjectCommand({
                 Bucket: ASSETS_BUCKET,
                 Key: transcriptionS3Key,
@@ -85,7 +129,7 @@ export const extractEpisodeAds = async (
             durationSeconds
         );
 
-        const extractionResult = await extractAdIntervals(transcription, {
+        const extractionResult = await extractFn(transcription, {
             podcastTitle: episode?.podcast_title,
             episodeTitle: episode?.title,
             episodeDescription: episode?.description,
@@ -94,7 +138,7 @@ export const extractEpisodeAds = async (
         const completedAt = new Date().toISOString();
         const adIntervalsS3Key = `${s3KeyPrefix}/ad_intervals.json`;
 
-        await s3Client.send(
+        await s3.send(
             new PutObjectCommand({
                 Bucket: ASSETS_BUCKET,
                 Key: adIntervalsS3Key,
@@ -115,7 +159,12 @@ export const extractEpisodeAds = async (
             })
         );
 
-        await episodeDb.updateFields(
+        const queueUrl = deps.queueUrl ?? process.env.QUEUE_URL;
+        if (!queueUrl) {
+            throw new Error("QUEUE_URL environment variable not set");
+        }
+
+        await db.updateFields(
             { episode_guid: episodeId },
             {
                 extraction_status: transactionStatus.AdsExtracted,
@@ -128,14 +177,10 @@ export const extractEpisodeAds = async (
             },
             ["error_message"]
         );
-
-        const queueUrl = process.env.QUEUE_URL;
-        if (!queueUrl) {
-            throw new Error("QUEUE_URL environment variable not set");
-        }
+        statusAdvanced = true;
 
         console.log(`[${episodeId}] Dispatching Podcast:RemoveAds`);
-        await sqsClient.send(
+        await sqs.send(
             new SendMessageCommand({
                 QueueUrl: queueUrl,
                 MessageBody: JSON.stringify({
@@ -153,6 +198,7 @@ export const extractEpisodeAds = async (
                 },
             })
         );
+        dispatchedDownstream = true;
 
         console.log(
             `[${episodeId}] Ad extraction completed: ${extractionResult.ad_intervals.length} interval(s) found using ${extractionResult.modelId} (tokens in=${extractionResult.usage.inputTokens}, out=${extractionResult.usage.outputTokens})`
@@ -169,11 +215,16 @@ export const extractEpisodeAds = async (
         };
     } catch (error) {
         console.error(`[${episodeId}] Error extracting ads:`, error);
+        // Record error_message without prematurely flipping extraction_status=Error so SQS
+        // retries cleanly; entries/dlq.ts marks extraction_status=Error if all retries exhaust.
+        // If SQS dispatch failed after advancing status, revert to ExtractingAds so retry runs.
         try {
-            await episodeDb.updateFields(
+            await db.updateFields(
                 { episode_guid: episodeId },
                 {
-                    extraction_status: transactionStatus.Error,
+                    ...(statusAdvanced && !dispatchedDownstream
+                        ? { extraction_status: transactionStatus.ExtractingAds }
+                        : {}),
                     error_message:
                         error instanceof Error ? error.message : String(error),
                     updated_at: new Date().toISOString(),
@@ -181,7 +232,7 @@ export const extractEpisodeAds = async (
             );
         } catch (dbError) {
             console.error(
-                `[${episodeId}] Failed to update error status in DynamoDB:`,
+                `[${episodeId}] Failed to record error_message in DynamoDB:`,
                 dbError
             );
         }
