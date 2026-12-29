@@ -24,6 +24,8 @@ const ASSETS_BUCKET = "pod-block-transcription-assets";
 
 export const DEFAULT_WHISPER_BEAM_SIZE = 1;
 export const DEFAULT_WHISPER_BEST_OF = 1;
+export const DEFAULT_WHISPER_MODEL_FILE = "ggml-small.en-tdrz.bin";
+const FALLBACK_WHISPER_MODEL_FILE = "ggml-base.en.bin";
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
     if (!raw) return fallback;
@@ -35,11 +37,13 @@ export interface WhisperCliArgsOptions {
     beamSize?: number;
     bestOf?: number;
     language?: string;
+    tinydiarize?: boolean;
 }
 
 /**
- * Builds whisper-cli arguments with anti-loop context suppression (`-mc 0 -sns`)
- * and greedy decoding (`-bs 1 -bo 1`) by default for fast CPU transcription.
+ * Builds whisper-cli arguments with anti-loop context suppression (`-mc 0 -sns`),
+ * greedy decoding (`-bs 1 -bo 1`), and optional tinydiarize (`-tdrz`) speaker-turn
+ * detection when using a `*-tdrz*` model.
  */
 export function buildWhisperCliArgs(
     modelPath: string,
@@ -53,6 +57,10 @@ export function buildWhisperCliArgs(
         options.bestOf ??
         parsePositiveInt(process.env.WHISPER_BEST_OF, DEFAULT_WHISPER_BEST_OF);
     const language = options.language ?? "en";
+    const envTdrzDisabled = process.env.WHISPER_TINYDIARIZE?.trim().toLowerCase() === "false";
+    const tinydiarize =
+        options.tinydiarize ??
+        (!envTdrzDisabled && path.basename(modelPath).toLowerCase().includes("tdrz"));
 
     return [
         "-mc",
@@ -62,6 +70,7 @@ export function buildWhisperCliArgs(
         String(beamSize),
         "-bo",
         String(bestOf),
+        ...(tinydiarize ? ["-tdrz"] : []),
         "-l",
         language,
         "-oj",
@@ -85,8 +94,19 @@ export function resolveWhisperBinaryAndModel(): { binPath: string; modelPath: st
         path.join(cppDir, "build", "whisper-cli"),
     ];
     const binPath = candidates.find((p) => fs.existsSync(p));
-    const modelPath = path.join(cppDir, "models", "ggml-base.en.bin");
-    if (binPath && fs.existsSync(modelPath)) {
+    if (!binPath) {
+        return null;
+    }
+
+    const modelsDir = path.join(cppDir, "models");
+    const preferredModel = process.env.WHISPER_MODEL_FILE?.trim() || DEFAULT_WHISPER_MODEL_FILE;
+    const modelCandidates = [
+        path.join(modelsDir, preferredModel),
+        path.join(modelsDir, DEFAULT_WHISPER_MODEL_FILE),
+        path.join(modelsDir, FALLBACK_WHISPER_MODEL_FILE),
+    ];
+    const modelPath = modelCandidates.find((p) => fs.existsSync(p));
+    if (modelPath) {
         return { binPath, modelPath };
     }
     return null;
@@ -128,7 +148,7 @@ function defaultRunWhisperCli(binPath: string, args: string[]): Promise<void> {
         execFile(
             binPath,
             args,
-            { maxBuffer: 10 * 1024 * 1024 },
+            { maxBuffer: 10 * 1024 * 1024, timeout: 810_000 },
             (error, _stdout, stderr) => {
                 if (error) {
                     reject(

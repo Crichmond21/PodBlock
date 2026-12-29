@@ -75,6 +75,27 @@ describe("podcastChunkTranscribe greedy decoding", () => {
         ]);
     });
 
+    it("auto-enables -tdrz for tinydiarize models and respects WHISPER_TINYDIARIZE=false", () => {
+        const oldTdrz = process.env.WHISPER_TINYDIARIZE;
+        try {
+            delete process.env.WHISPER_TINYDIARIZE;
+            expect(
+                buildWhisperCliArgs("/models/ggml-small.en-tdrz.bin", "/tmp/c0.wav")
+            ).toContain("-tdrz");
+            expect(
+                buildWhisperCliArgs("/models/ggml-base.en.bin", "/tmp/c0.wav")
+            ).not.toContain("-tdrz");
+
+            process.env.WHISPER_TINYDIARIZE = "false";
+            expect(
+                buildWhisperCliArgs("/models/ggml-small.en-tdrz.bin", "/tmp/c0.wav")
+            ).not.toContain("-tdrz");
+        } finally {
+            if (oldTdrz === undefined) delete process.env.WHISPER_TINYDIARIZE;
+            else process.env.WHISPER_TINYDIARIZE = oldTdrz;
+        }
+    });
+
     it("runs whisper-cli with greedy flags, uploads normalized chunk JSON, and dispatches merge on final chunk", async () => {
         delete process.env.WHISPER_BEAM_SIZE;
         delete process.env.WHISPER_BEST_OF;

@@ -83,19 +83,19 @@ const AD_INTERVALS_JSON_SCHEMA = {
         ad_intervals: {
             type: "array",
             description:
-                "Ordered list of unambiguous commercial advertisement, paid sponsorship, or third-party promo intervals detected in this transcript window. Return an empty array [] if no ads are present.",
+                "Ordered list of unambiguous commercial advertisements, paid sponsorships, or external podcast cross-promos in this transcript window. Return [] if none appear.",
             items: {
                 type: "object",
                 properties: {
                     startSegmentId: {
                         type: "integer",
                         description:
-                            "Segment ID number (the integer after # at the start of the line) where the advertisement begins.",
+                            "Segment #id where the advertisement begins (including its opening hook, teaser question, personal setup, jingle, or break lead-in).",
                     },
                     endSegmentId: {
                         type: "integer",
                         description:
-                            "INCLUSIVE segment ID of the LAST line that is still part of the advertisement (NEVER the first line of resumed episode talk/narration after the ad); must be >= startSegmentId.",
+                            "INCLUSIVE segment #id of the LAST line of the advertisement (NEVER the first line of resumed show conversation, narration, or filler); must be >= startSegmentId.",
                     },
                     confidence: {
                         type: "string",
@@ -117,7 +117,7 @@ const AD_INTERVALS_JSON_SCHEMA = {
                     sponsor: {
                         type: "string",
                         description:
-                            "Commercial brand, product, service, or external promoted show. Omit if unclear (never put the podcast's own show name or 'N/A').",
+                            "Commercial brand, product, service, or external promoted show. Omit if unclear (never put the podcast's own show name or 'Unknown'/'N/A').",
                     },
                     reason: {
                         type: "string",
@@ -187,16 +187,17 @@ function splitSegmentBySentences(seg: TranscriptionSegment): TranscriptionSegmen
 
     for (let i = 0; i < mergedParts.length; i++) {
         consumed += mergedParts[i].length;
-        const nextEnd =
-            i === mergedParts.length - 1
-                ? seg.end
-                : Number((seg.start + (totalDur * consumed) / totalChars).toFixed(3));
+        const isLast = i === mergedParts.length - 1;
+        const nextEnd = isLast
+            ? seg.end
+            : Number((seg.start + (totalDur * consumed) / totalChars).toFixed(3));
         if (nextEnd > cursor) {
             result.push({
                 id: seg.id,
                 start: Number(cursor.toFixed(3)),
                 end: nextEnd,
                 text: mergedParts[i],
+                ...(isLast && seg.speakerTurnNext ? { speakerTurnNext: true } : {}),
             });
             cursor = nextEnd;
         }
@@ -230,10 +231,19 @@ function collapseWhisperRepetitionRuns(
     return out;
 }
 
+function formatTranscriptLines(segments: TranscriptionSegment[]): string[] {
+    return segments.map((seg, idx) => {
+        const prevTurn = idx > 0 && segments[idx - 1].speakerTurnNext === true;
+        const turnPrefix = prevTurn ? "[TURN] " : "";
+        return `#${seg.id} [${formatSegmentTimestamp(seg.start)}]: ${turnPrefix}${seg.text.trim()}`;
+    });
+}
+
 /**
- * Formats transcript segments as `#id [timestamp]: text` into overlapping windows bounded by
- * character count. Splits multi-sentence Whisper segments so ad boundaries land cleanly on
- * sentence starts/ends while integer segment IDs prevent timestamp drift/hallucination.
+ * Formats transcript segments as `#id [timestamp]: text` (with `[TURN]` prefix on speaker
+ * changes when `speakerTurnNext` is provided by tinydiarize) into overlapping windows bounded
+ * by character count. Splits multi-sentence Whisper segments so boundaries land cleanly on
+ * sentence starts/ends.
  */
 export function buildTranscriptWindows(
     transcription: NormalizedTranscription,
@@ -270,14 +280,10 @@ export function buildTranscriptWindows(
     }));
 
     const segmentsById = new Map<number, TranscriptionSegment>();
-    const formattedLines: string[] = [];
-
     for (const seg of segments) {
         segmentsById.set(seg.id, seg);
-        formattedLines.push(
-            `#${seg.id} [${formatSegmentTimestamp(seg.start)}]: ${seg.text.trim()}`
-        );
     }
+    const formattedLines = formatTranscriptLines(segments);
 
     const windows: TranscriptWindow[] = [];
     let startIdx = 0;
@@ -368,6 +374,7 @@ export interface NormalizeAdIntervalsOptions {
     preRollSnapSeconds?: number;
     postRollSnapSeconds?: number;
     lastSpokenEndSeconds?: number;
+    separateDynamicFromHost?: boolean;
 }
 
 /**
@@ -451,7 +458,16 @@ export function normalizeAndMergeAdIntervals(
     const merged: AdInterval[] = [];
     for (const current of cleaned) {
         const prev = merged[merged.length - 1];
-        if (!prev || current.startSeconds > prev.endSeconds + mergeGapSeconds) {
+        const isDynamicMismatch =
+            opts.separateDynamicFromHost === true &&
+            prev !== undefined &&
+            (prev.adType === "dynamic_insertion") !==
+                (current.adType === "dynamic_insertion");
+        if (
+            !prev ||
+            current.startSeconds > prev.endSeconds + mergeGapSeconds ||
+            isDynamicMismatch
+        ) {
             merged.push(current);
             continue;
         }
@@ -503,58 +519,88 @@ export function normalizeAndMergeAdIntervals(
     return finalMerged;
 }
 
-function buildPrompts(
+function parseEpisodeDescription(episodeDescription?: string): {
+    sponsors?: string;
+    chapters?: string;
+} {
+    if (!episodeDescription) return {};
+    const parts = episodeDescription.split(/\bCHAPTERS:\s*/i);
+    const sponsors = parts[0]?.trim().slice(0, 1000) || undefined;
+    // Strip raw timestamps (00:11:29) so the model never confuses chapter minutes with segment #ids
+    const chapters = parts[1]
+        ? parts[1].replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, "·").trim().slice(0, 800)
+        : undefined;
+    return { sponsors, chapters };
+}
+
+function buildAdPrompt(
     window: TranscriptWindow,
     podcastTitle?: string,
     episodeTitle?: string,
     episodeDescription?: string,
     repairError?: string,
-    jsonOnlyFallback: boolean = false
+    jsonOnlyFallback: boolean = false,
+    refinementHint?: string
 ): { system: string; user: string } {
-    const system = [
-        "You are a high-precision podcast audio editor detecting commercial advertisements to remove from episode audio.",
-        "False positives delete genuine episode conversation. Many podcast episodes contain ZERO ads—returning an empty `ad_intervals` array is normal and expected when no ads appear.",
-        "Each line begins with `#id [timestamp]: text`.",
-        "Emit ONE SEPARATE item in `ad_intervals` for EACH distinct advertisement, paid sponsorship, or external podcast cross-promo. NEVER bridge across episode conversation between two separate ad breaks.",
-        "Mark ALL of the following real advertisement types:",
-        "1. External dynamic/broadcast commercials (`adType=\"dynamic_insertion\"`): brand jingles, national campaigns, auto/retail dealer spots ('Visit your local ... dealer', 'See retailer for details'), or PSAs—often spliced at [0:00] before the hosts speak, mid-roll, or post-roll without host lead-ins.",
-        "2. Host-read sponsor spots (`adType=\"host_read\"`): paid product, service, or Patreon/membership reads containing an advertiser CTA (spoken URL/domain, promo/discount code, phone number, app download, free quote/trial/inspection offer, giveaway/Patreon link, or 'sponsored by' / 'brought to you by' phrasing).",
-        "3. External podcast cross-promos and show trailers (`adType=\"promo\"` or `adType=\"host_read\"`): either a host read or an inserted clip from another show's host pitching a DIFFERENT podcast, ending with CTAs like 'wherever you get your podcasts', 'search for [Show] in your podcast app', or 'follow/listen on Apple Podcasts or Spotify'. Identify the promoted show name in `sponsor`.",
-        "4. Stacked multi-ad breaks: pre-roll and mid-roll breaks very often contain 2–3 distinct commercials or sponsor reads back-to-back with ZERO episode content between them. Check immediately before and after every ad you spot and emit EVERY consecutive ad in the break separately—never stop after only the first spot.",
-        "If an interval has NO explicit advertiser CTA, external podcast cross-promo CTA, broadcast commercial pitch, or sponsorship phrasing, omit it. Every `host_read`, `promo`, or `sponsor_mention` MUST identify the real advertiser or promoted external show in `sponsor`.",
-        "Strict exclusions — NEVER mark any of the following as ads:",
-        "- The podcast's own show name, title, host introductions, or episode sign-offs (e.g. 'This is [Show Name]', 'Welcome to...', 'Thanks for listening', 'See you next week').",
-        "- Inside jokes, sarcastic/parody 'brought to you by' shoutouts to hosts/friends/crew, humorous fake business ideas, or passing banter/shoutouts to public figures without a real paid offer or external CTA.",
-        "- Editorial listener outreach where hosts give a show/staff email asking listeners to submit questions, tips, case suggestions, or vehicles for review—listener/editorial outreach is NEVER an ad.",
-        "- Normal conversation, reviews, opinions, news, or buying/pricing discussions about cars, tech, AI, companies, books, movies, or policies—never treat hosts discussing a brand or topic in conversation as a paid ad.",
-        "- Speculative or 'implied' CTAs from non-commercial discussion.",
-        "Use Show Name, Episode Title, and Episode Description as grounding context: match transcript `[timestamp]` markers against non-sponsor chapters—EXCEPT note that RSS `CHAPTERS:` timestamps (such as `00:00:00`) do NOT account for dynamically inserted pre-roll or mid-roll ads, so NEVER skip a spoken `[0:00]` commercial because a static chapter starts at `00:00:00`. Conversely, explicit sponsors listed in the description confirm real sponsor reads ONLY when that sponsor/offer is actually spoken in those transcript segments (never hallucinate a sponsor from metadata alone).",
-        "Do NOT emit low-confidence guesses—if you are not confident a segment is a real commercial ad or sponsor read, omit it.",
-        "Always check the 1–5 segments right before an ad pitch and set `startSegmentId` to the exact opening hook, teaser question, personal setup, or break lead-in sentence (e.g. 'Taking a break...', 'Support comes from...', 'Brought to you by...', or an opening rhetorical question/anecdote that transitions straight into the pitch). Set `startSegmentId` to `#0` if the file begins straight into a commercial before the hosts' welcome. Similarly check 1–3 lines after a spoken URL/CTA so `endSegmentId` includes any trailing URL continuation, follow-up CTA, or disclaimer without leaking into subsequent episode conversation.",
-        `You MUST respond by calling the ${TOOL_NAME} tool conforming strictly to its JSON schema (or returning strictly valid JSON if tool invocation is disabled).`,
-    ].join("\n");
+    const isZoomedRefinement = Boolean(refinementHint);
+    const { sponsors, chapters } = parseEpisodeDescription(episodeDescription);
 
-    const metadataLines: string[] = [];
-    if (podcastTitle) metadataLines.push(`Show Name: ${podcastTitle}`);
-    if (episodeTitle) metadataLines.push(`Episode Title: ${episodeTitle}`);
-    if (episodeDescription) metadataLines.push(`Episode Description: ${episodeDescription}`);
-    metadataLines.push(
-        `Transcript Window #${window.windowIndex + 1} (segments #${window.startSegmentId}..#${window.endSegmentId})`
-    );
+    // 2 crisp roles instead of 5 specialized prompts:
+    //  - Pass 1 (Detection): high-precision scan across overlapping transcript windows.
+    //  - Pass 2 (Refinement): boundary-focused prompt that walks backward into opening hooks
+    //    and forward through closing URL/CTA repeats (or rejects false positives).
+    const system = isZoomedRefinement
+        ? [
+              "You are refining exact start and end segment boundaries of a podcast ad break (or checking an opening/closing dynamic-ad slot) in this zoomed transcript slice.",
+              "Transcript lines are `#id [timestamp]: text` (with `[TURN]` marking speaker changes when available).",
+              "Ads VERY OFTEN begin 1–6 lines BEFORE the sponsor/brand name is spoken—with an opening hook, rhetorical question, personal story/anecdote, stranger's first-person testimonial ('I've grown up here...'), jingle, or break lead-in.",
+              "Rules:",
+              "1. Walk BACKWARD line-by-line before the brand/show name to the exact first sentence where the prior episode topic ends and the ad's opening hook, testimonial, jingle, or setup begins. NEVER start on a mid-ad pivot line like 'That's why I'm hooked on/all in on/love [Brand]', 'That's where [Brand] comes in', or 'It's a podcast where...'—walk backward past the entire problem/anecdote monologue leading into that pivot! Start at `#0` for pre-rolls before the hosts greet listeners.",
+              "2. Walk FORWARD through the VERY LAST closing CTA, repeated URL/domain line (e.g. 'mazehq.com slash darknet.', 'Slash [handle].'), spelling, tagline ('Enjoy Coca-Cola.', 'That's Drive with Jim Farley.'), or disclaimer ('Link is in the show notes.', 'Rates may vary.'). `endSegmentId` is INCLUSIVE—stop STRICTLY before resumed show talk, Q&A, narration, welcome greetings, or conversational filler ('Well,', 'Yeah,', 'So,').",
+              "3. NEVER drop a back-to-back 2nd or 3rd sponsor read or external commercial! If another distinct sponsor read, external dynamic commercial (classify external broadcast/jingle commercials like Coca-Cola/Hilton/Meta/Kia as `adType=\"dynamic_insertion\"`), or podcast promo touches this ad immediately with ZERO episode talk between them, emit it as a SEPARATE object with its own `sponsor`. NEVER bridge across episode conversation!",
+              "4. Return an EMPTY `ad_intervals` array [] if this slice is a FALSE POSITIVE (host welcome/sign-off, listener email outreach asking for tips/questions/cars, inside joke, or guest interview/editorial chapter about a guest's own business with no paid CTA).",
+              `Respond strictly via the ${TOOL_NAME} tool (or raw JSON if tool invocation is disabled).`,
+          ].join("\n")
+        : [
+              "You are an expert podcast audio editor detecting commercial advertisements to remove from episode audio.",
+              "False positives delete real episode conversation. Many episodes or windows contain ZERO ads—returning an empty `ad_intervals` array [] is normal and expected.",
+              "Transcript lines are formatted `#id [timestamp]: text` (with `[TURN]` marking speaker changes when available: rapid `[TURN]` back-and-forth is typically host/guest banter, whereas an uninterrupted stretch after a `[TURN]` is often a solo host read or external commercial).",
+              "",
+              "WHAT TO DETECT (emit ONE separate item per distinct ad/sponsor, even when 2–3 ads run back-to-back with zero episode talk between them):",
+              "1. `dynamic_insertion`: External broadcast commercials, brand jingles (e.g. Coca-Cola, Hilton, auto/retail dealer spots), or PSAs spliced at [0:00] pre-roll, mid-roll, or post-roll—often with NO URL or host intro, and often starting 1–5 lines before the brand is named.",
+              "2. `host_read`: Paid sponsor reads or Patreon/membership promos containing a concrete advertiser CTA (spoken URL/domain, promo/discount code, % off, free quote/trial/shipping, link in show notes/description, app download, giveaway, or 'sponsored by' / 'brought to you by' with a real offer).",
+              "3. `promo`: External podcast cross-promos or show trailers pitching a DIFFERENT podcast, ending with 'wherever you get your podcasts', 'search for [Show] in your podcast app', or 'subscribe/follow'. Put the promoted show name in `sponsor`.",
+              "",
+              "STRICT EXCLUSIONS — NEVER mark:",
+              "- Show welcomes/intros ('Hello and welcome to...', 'This is [Show Name]'), host sign-offs ('Thanks for listening', 'See you next week'), or the podcast's own show name.",
+              "- Listener/editorial outreach where hosts give a show/staff email asking for questions, tips, case suggestions, or vehicles to review.",
+              "- Guest introductions, guest interviews, or playful 'brought to you by [Guest's Business]' discussions about an in-studio guest's own business/company/book/project when there is NO paid sponsor CTA.",
+              "- Normal conversation, banter, jokes, reviews, or news discussing cars, tech, AI, or brands.",
+              "",
+              "NEVER bridge across episode talk between two separate ad breaks, and NEVER emit an ad from description metadata unless those exact sponsor words are actually spoken in THIS transcript window.",
+              `Respond strictly via the ${TOOL_NAME} tool (or raw JSON if tool invocation is disabled).`,
+          ].join("\n");
 
-    const parts = [
-        metadataLines.join("\n"),
-        "",
-        "Transcript:",
-        window.text,
-    ];
+    const metadataLines = [
+        podcastTitle ? `Show Name: ${podcastTitle}` : null,
+        episodeTitle ? `Episode Title: ${episodeTitle}` : null,
+        sponsors ? `Episode Description / Sponsors: ${sponsors}` : null,
+        chapters && !isZoomedRefinement
+            ? `Editorial Episode Topics (NOT paid sponsors unless also listed in Sponsors above): ${chapters}`
+            : null,
+        refinementHint
+            ? `${refinementHint}\nZoomed Transcript Slice (segments #${window.startSegmentId}..#${window.endSegmentId}):`
+            : `Transcript Window #${window.windowIndex + 1} (segments #${window.startSegmentId}..#${window.endSegmentId}):`,
+    ].filter((v): v is string => v !== null);
+
+    const parts = [metadataLines.join("\n"), "", window.text];
 
     if (repairError) {
         parts.push(
             "",
             jsonOnlyFallback
-                ? `IMPORTANT: Respond ONLY with a raw JSON object matching { "ad_intervals": [ { "startSegmentId": number, "endSegmentId": number, "confidence": "high"|"medium"|"low", "adType": "host_read"|"dynamic_insertion"|"promo"|"sponsor_mention"|"unknown", "sponsor"?: string, "reason": string } ] } (no markdown fences or extra commentary). Previous error: ${repairError}`
-                : `IMPORTANT: Your previous response failed strict schema validation with the following error. Fix the output and call ${TOOL_NAME} again:\n${repairError}`
+                ? `IMPORTANT: Respond ONLY with a raw JSON object matching { "ad_intervals": [ { "startSegmentId": number, "endSegmentId": number, "confidence": "high"|"medium"|"low", "adType": "host_read"|"dynamic_insertion"|"promo"|"sponsor_mention"|"unknown", "sponsor"?: string, "reason": string } ] }. Previous error: ${repairError}`
+                : `IMPORTANT: Your previous response failed strict schema validation. Fix the output and call ${TOOL_NAME} again:\n${repairError}`
         );
     }
 
@@ -572,7 +618,6 @@ function extractRawPayloadFromConverse(
         }
     }
 
-    // Fallback: if a model emits JSON in a text block despite toolChoice, try extracting it
     for (const block of contentBlocks) {
         if (typeof block.text === "string" && block.text.trim()) {
             const cleaned = block.text
@@ -590,201 +635,106 @@ function extractRawPayloadFromConverse(
     return undefined;
 }
 
-const AD_LEAD_IN_PATTERNS: RegExp[] = [
-    /\b(?:folks,?\s+)?taking a break\b/i,
-    /\btake a quick break\b/i,
-    /\bquick break\b/i,
-    /\bsupport (?:of the show )?(?:is )?coming in\b/i,
-    /\bsupport for (?:this|today'?s) (?:episode|show) comes from\b/i,
-    /\b(?:this|today'?s) episode is (?:brought to you|sponsored) by\b/i,
-    /\bword from our sponsor/i,
-    /\bthanks to our sponsor/i,
-];
+const CONVERSATIONAL_FILLER_OPEN =
+    /^(?:well|yeah|yep|yes|no|so|okay|ok|um|uh|right|anyway|wait|oh|ah|huh)[,\s]*$/i;
 
-const AD_CLOSING_TAIL_PATTERNS: RegExp[] = [
-    /^(?:slash|\/)\s+/i,
-    /\b(?:link is in the show notes|check the show notes|terms (?:and conditions )?apply|rates may vary|see (?:retailer|dealer) for .{0,25}details)\b/i,
-    /^(?:(?:again,?\s+)?that'?s|enjoy|check out|visit|try|go to|learn more at)\b/i,
-];
-
-const STANDALONE_CLOSING_URL_OR_CODE =
-    /^(?:(?:again,?\s+)?(?:that'?s\s+|at\s+)?)?(?:[a-z0-9-]+(?:\.[a-z0-9-]+)*\s*(?:\.|dot\s+)(?:com|org|net|io|co|fm|ai|skin|app|to)|(?:[A-Za-z]-){2,}[A-Za-z]\.(?:com|org|net|io|co|fm|ai))\s*(?:\/|slash\b)|^(?:(?:again,?\s+)?(?:use\s+|with\s+|enter\s+)?(?:promo|discount|offer)\s*code\b|code\s+[a-z0-9-]+(?:\s+for\b|[.,!?]*$))/i;
-
-const SPONSOR_CLOSING_SIGNAL =
-    /\b(?:[a-z0-9-]+\.(?:com|org|net|io|co|fm|ai|skin|app|to)|dot\s+(?:com|org|net|io|co|fm|ai)|(?:promo|discount|offer)?\s*code\b|(?:[A-Za-z]-){2,}[A-Za-z])\b/i;
-
-const RESUMED_CONTENT_OPENER =
-    /^(?:here'?s|next question|now,?\s|so,?\s+(?:this week|anyway)|back at|on the morning|welcome\b|hello\b)/i;
-
-function snapEndSegmentToClosingCta(
+function walkStartToSentenceStart(
     segmentsById: Map<number, TranscriptionSegment>,
-    endSegId: number,
-    windowEndId: number,
-    sponsor?: string
-): TranscriptionSegment {
-    let bestSeg = segmentsById.get(endSegId)!;
-
-    // 1. Finish an open mid-sentence Whisper split (e.g. "Most AI tools are still answering questions"
-    //    followed by "while perplexity computer is completing full projects.")
-    for (let step = 0; step < 2 && bestSeg.id < windowEndId; step++) {
-        const nextSeg = segmentsById.get(bestSeg.id + 1);
-        if (!nextSeg) break;
-        if (nextSeg.start - bestSeg.end > 1.5) break;
-        if (nextSeg.end - nextSeg.start > 10) break;
-
-        const currTrimmed = bestSeg.text.trim();
-        const nextTrimmed = nextSeg.text.trim();
-        const currEndsOpen =
-            currTrimmed.length > 0 && !/[.!?]["')\]]*$/.test(currTrimmed);
-        const nextStartsLower = /^[a-z]/.test(nextTrimmed);
-
-        if (currEndsOpen && nextStartsLower) {
-            bestSeg = nextSeg;
-        } else {
-            break;
-        }
-    }
-
-    const sponsorTokens = (sponsor ?? "")
-        .split(/[,;&/]+/)
-        .map((s) => s.trim().toLowerCase())
-        .filter((s) => s.length >= 3);
-
-    for (let step = 0; step < 2 && bestSeg.id < windowEndId; step++) {
-        const nextSeg = segmentsById.get(bestSeg.id + 1);
-        if (!nextSeg) break;
-        if (nextSeg.start - bestSeg.end > 1.5) break;
-        if (nextSeg.end - nextSeg.start > 12) break;
-
-        const nextTrimmed = nextSeg.text.trim();
-        if (
-            LISTENER_OUTREACH_CONTEXT.test(nextTrimmed) ||
-            nextTrimmed.search(EMAIL_OUTREACH_PHRASE) !== -1
-        ) {
-            break;
-        }
-
-        const nextLower = nextTrimmed.toLowerCase();
-        const matchesClosingPattern = AD_CLOSING_TAIL_PATTERNS.some((re) =>
-            re.test(nextTrimmed)
-        );
-        const mentionsSponsor = sponsorTokens.some((tok) =>
-            nextLower.includes(tok)
-        );
-
-        // Extend into a short trailing disclaimer/URL/code repeat directly, or into a
-        // short closing tagline/URL/spelling line ("Check out Claude Pro...",
-        // "That's Drive with Jim Farley.", "Mazehq.com slash darknet.") when it also
-        // echoes the sponsor name and does not open resumed show conversation.
-        const isUnambiguousTail =
-            /^(?:slash|\/)\s+/i.test(nextTrimmed) ||
-            /\b(?:link is in the show notes|check the show notes|terms (?:and conditions )?apply|rates may vary|see (?:retailer|dealer) for .{0,25}details|subscribe\s+(?:today|now)|wherever you (?:get|listen to)(?: your)? podcasts?)\b/i.test(
-                nextTrimmed
-            ) ||
-            (nextTrimmed.length <= 90 &&
-                STANDALONE_CLOSING_URL_OR_CODE.test(nextTrimmed));
-
-        const isSponsorEchoTail =
-            mentionsSponsor &&
-            nextTrimmed.length <= 100 &&
-            !RESUMED_CONTENT_OPENER.test(nextTrimmed) &&
-            (matchesClosingPattern || SPONSOR_CLOSING_SIGNAL.test(nextTrimmed));
-
-        if (isUnambiguousTail || isSponsorEchoTail) {
-            bestSeg = nextSeg;
-        } else {
-            break;
-        }
-    }
-
-    return bestSeg;
-}
-
-function snapStartSegmentToLeadIn(
-    segmentsById: Map<number, TranscriptionSegment>,
-    startSegId: number,
+    startSeg: TranscriptionSegment,
     windowStartId: number
 ): TranscriptionSegment {
-    const baseSeg = segmentsById.get(startSegId)!;
-
-    // 1. Never start mid-sentence across a Whisper segment split: walk back while the
-    //    current segment starts with a lowercase continuation or the prior segment lacks
-    //    terminal punctuation (within a tight 1.5s gap and at most 15s / 4 segments).
-    let sentenceStartId = startSegId;
-    let sentenceStartSeg = baseSeg;
-    for (let steps = 0; steps < 4 && sentenceStartId > windowStartId; steps++) {
-        const prev = segmentsById.get(sentenceStartId - 1);
+    let best = startSeg;
+    for (let step = 0; step < 4 && best.id > windowStartId; step++) {
+        const prev = segmentsById.get(best.id - 1);
         if (!prev) break;
-        if (sentenceStartSeg.start - prev.end > 1.5) break;
-        if (baseSeg.start - prev.start > 15) break;
+        if (best.start - prev.end > 1.5 || startSeg.start - prev.start > 15) break;
 
-        const currTrimmed = sentenceStartSeg.text.trim();
+        const currTrimmed = best.text.trim();
         const prevTrimmed = prev.text.trim();
         const currStartsLower = /^[a-z]/.test(currTrimmed);
         const prevEndsOpen =
             prevTrimmed.length > 0 && !/[.!?]["')\]]*$/.test(prevTrimmed);
 
         if (currStartsLower || prevEndsOpen) {
-            sentenceStartId = prev.id;
-            sentenceStartSeg = prev;
+            best = prev;
         } else {
             break;
         }
     }
-
-    const minId = Math.max(windowStartId, sentenceStartId - 4);
-    let bestSeg = sentenceStartSeg;
-
-    for (let id = sentenceStartId - 1; id >= minId; id--) {
-        const candidate = segmentsById.get(id);
-        if (!candidate) continue;
-        if (sentenceStartSeg.start - candidate.start > 25) break;
-
-        const nextSeg = segmentsById.get(id + 1);
-        const combined = nextSeg
-            ? `${candidate.text.trim()} ${nextSeg.text.trim()}`
-            : candidate.text.trim();
-
-        // Match lead-in directly inside candidate, or starting in candidate & finishing in nextSeg
-        const matchInCandidate = AD_LEAD_IN_PATTERNS.some((re) =>
-            re.test(candidate.text)
-        );
-        const matchAcrossBoundary =
-            !matchInCandidate &&
-            AD_LEAD_IN_PATTERNS.some((re) => {
-                const m = combined.match(re);
-                return m !== null && (m.index ?? 0) < candidate.text.trim().length;
-            });
-
-        if (matchInCandidate || matchAcrossBoundary) {
-            bestSeg = candidate;
-        }
-    }
-
-    return bestSeg;
+    return best;
 }
 
-async function invokeAdExtractionPromptLoop(
+function finishOpenMidSentenceSplit(
+    segmentsById: Map<number, TranscriptionSegment>,
+    endSeg: TranscriptionSegment,
+    windowEndId: number
+): TranscriptionSegment {
+    let best = endSeg;
+    for (let step = 0; step < 2 && best.id < windowEndId; step++) {
+        const nextSeg = segmentsById.get(best.id + 1);
+        if (!nextSeg) break;
+        if (nextSeg.start - best.end > 1.5 || nextSeg.end - nextSeg.start > 10) break;
+
+        const currTrimmed = best.text.trim();
+        const nextTrimmed = nextSeg.text.trim();
+        const currEndsOpen =
+            currTrimmed.length > 0 &&
+            !/[.!?]["')\]]*$/.test(currTrimmed) &&
+            !CONVERSATIONAL_FILLER_OPEN.test(currTrimmed);
+        if (currEndsOpen && /^[a-z]/.test(nextTrimmed)) {
+            best = nextSeg;
+        } else {
+            break;
+        }
+    }
+    return best;
+}
+
+function isTransientBedrockError(err: unknown): boolean {
+    if (!err || typeof err !== "object") return false;
+    const e = err as { name?: string; message?: string; $metadata?: { httpStatusCode?: number } };
+    const code = e.$metadata?.httpStatusCode;
+    if (code === 429 || (typeof code === "number" && code >= 500 && code < 600)) {
+        return true;
+    }
+    const name = e.name ?? "";
+    return (
+        name === "ThrottlingException" ||
+        name === "ServiceUnavailableException" ||
+        name === "InternalServerException" ||
+        name === "ModelTimeoutException" ||
+        /throttl|too many requests|service unavailable|timed?\s*out/i.test(e.message ?? "")
+    );
+}
+
+async function invokeAdExtractionWindow(
     client: Pick<BedrockRuntimeClient, "send">,
     modelId: string,
-    bounds: { startSegmentId: number; endSegmentId: number },
+    window: TranscriptWindow,
     segmentsById: Map<number, TranscriptionSegment>,
-    maxTokens: number,
+    podcastTitle: string | undefined,
+    episodeTitle: string | undefined,
+    episodeDescription: string | undefined,
     maxAttempts: number,
-    failureContext: string,
-    buildPromptFn: (
-        repairError: string | undefined,
-        jsonOnlyFallback: boolean
-    ) => { system: string; user: string }
+    refinementHint?: string
 ): Promise<{ intervals: AdInterval[]; usage: AdExtractionUsage }> {
+    const isZoomedRefinement = Boolean(refinementHint);
     let lastError = "";
     let useToolChoice = true;
     const totalUsage: AdExtractionUsage = { inputTokens: 0, outputTokens: 0 };
+    const failureContext = isZoomedRefinement
+        ? "Boundary refinement failed"
+        : `Ad extraction failed schema validation for window ${window.windowIndex}`;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        const { system, user } = buildPromptFn(
+        const { system, user } = buildAdPrompt(
+            window,
+            podcastTitle,
+            episodeTitle,
+            episodeDescription,
             attempt > 1 ? lastError : undefined,
-            !useToolChoice
+            !useToolChoice,
+            refinementHint
         );
 
         const command = new ConverseCommand({
@@ -793,7 +743,7 @@ async function invokeAdExtractionPromptLoop(
             messages: [{ role: "user", content: [{ text: user }] }],
             inferenceConfig: {
                 temperature: 0,
-                maxTokens,
+                maxTokens: isZoomedRefinement ? 2048 : 4096,
             },
             ...(useToolChoice
                 ? {
@@ -803,7 +753,7 @@ async function invokeAdExtractionPromptLoop(
                                   toolSpec: {
                                       name: TOOL_NAME,
                                       description:
-                                          "Records detected advertisement intervals using exact segment IDs.",
+                                          "Records detected advertisement intervals using exact segment IDs and verbatim boundary quotes.",
                                       inputSchema: {
                                           json: AD_INTERVALS_JSON_SCHEMA as any,
                                       },
@@ -828,6 +778,10 @@ async function invokeAdExtractionPromptLoop(
                 useToolChoice = false;
             }
             lastError = msg;
+            if (attempt < maxAttempts && isTransientBedrockError(err)) {
+                const delayMs = Math.min(4000, 500 * Math.pow(2, attempt - 1));
+                await new Promise((resolve) => setTimeout(resolve, delayMs));
+            }
             continue;
         }
 
@@ -853,8 +807,8 @@ async function invokeAdExtractionPromptLoop(
 
         for (const item of parsed.data.ad_intervals) {
             if (
-                item.startSegmentId < bounds.startSegmentId ||
-                item.endSegmentId > bounds.endSegmentId
+                item.startSegmentId < window.startSegmentId ||
+                item.endSegmentId > window.endSegmentId
             ) {
                 skippedOutOfRange.push(
                     `#${item.startSegmentId}..#${item.endSegmentId}`
@@ -863,28 +817,31 @@ async function invokeAdExtractionPromptLoop(
             }
 
             const rawStartSeg = segmentsById.get(item.startSegmentId);
-            const endSeg = segmentsById.get(item.endSegmentId);
-            if (!rawStartSeg || !endSeg) {
+            const rawEndSeg = segmentsById.get(item.endSegmentId);
+            if (!rawStartSeg || !rawEndSeg) {
                 skippedOutOfRange.push(
                     `#${!rawStartSeg ? item.startSegmentId : item.endSegmentId}`
                 );
                 continue;
             }
-            const startSeg = snapStartSegmentToLeadIn(
+
+            const startSeg = walkStartToSentenceStart(
                 segmentsById,
-                item.startSegmentId,
-                bounds.startSegmentId
+                rawStartSeg,
+                window.startSegmentId
             );
-            const snappedEndSeg = snapEndSegmentToClosingCta(
+            const endSeg = finishOpenMidSentenceSplit(
                 segmentsById,
-                item.endSegmentId,
-                bounds.endSegmentId,
-                item.sponsor
+                rawEndSeg,
+                window.endSegmentId
             );
+            if (endSeg.end <= startSeg.start) {
+                continue;
+            }
 
             resolved.push({
                 startSeconds: startSeg.start,
-                endSeconds: snappedEndSeg.end,
+                endSeconds: endSeg.end,
                 confidence: item.confidence,
                 adType: item.adType,
                 sponsor: item.sponsor,
@@ -894,18 +851,15 @@ async function invokeAdExtractionPromptLoop(
 
         if (skippedOutOfRange.length > 0) {
             if (attempt < maxAttempts) {
-                lastError = `Segment range ${skippedOutOfRange.join(", ")} is outside window bounds [#${bounds.startSegmentId}..#${bounds.endSegmentId}]. Every ID MUST be strictly inside [#${bounds.startSegmentId}..#${bounds.endSegmentId}]; omit or fix out-of-range items.`;
+                lastError = `Segment range ${skippedOutOfRange.join(", ")} is outside window bounds [#${window.startSegmentId}..#${window.endSegmentId}]. Every ID MUST be strictly inside [#${window.startSegmentId}..#${window.endSegmentId}]; omit or fix out-of-range items.`;
                 continue;
             }
             console.warn(
-                `${failureContext}: dropping out-of-bounds segment item(s) ${skippedOutOfRange.join(", ")} on final attempt (keeping ${resolved.length} valid interval(s) in [#${bounds.startSegmentId}..#${bounds.endSegmentId}]).`
+                `${failureContext}: dropping out-of-bounds segment item(s) ${skippedOutOfRange.join(", ")} on final attempt (keeping ${resolved.length} valid interval(s) in [#${window.startSegmentId}..#${window.endSegmentId}]).`
             );
         }
 
-        return {
-            intervals: resolved,
-            usage: totalUsage,
-        };
+        return { intervals: resolved, usage: totalUsage };
     }
 
     throw new Error(
@@ -913,41 +867,13 @@ async function invokeAdExtractionPromptLoop(
     );
 }
 
-async function extractWindowWithRetry(
-    client: Pick<BedrockRuntimeClient, "send">,
-    modelId: string,
-    window: TranscriptWindow,
-    segmentsById: Map<number, TranscriptionSegment>,
-    podcastTitle: string | undefined,
-    episodeTitle: string | undefined,
-    episodeDescription: string | undefined,
-    maxAttempts: number
-): Promise<{ intervals: AdInterval[]; usage: AdExtractionUsage }> {
-    return invokeAdExtractionPromptLoop(
-        client,
-        modelId,
-        {
-            startSegmentId: window.startSegmentId,
-            endSegmentId: window.endSegmentId,
-        },
-        segmentsById,
-        4096,
-        maxAttempts,
-        `Ad extraction failed schema validation for window ${window.windowIndex}`,
-        (repairError, jsonOnlyFallback) =>
-            buildPrompts(
-                window,
-                podcastTitle,
-                episodeTitle,
-                episodeDescription,
-                repairError,
-                jsonOnlyFallback
-            )
-    );
-}
+const HARD_COMMERCIAL_CTA_SIGNAL =
+    /\b(?:dot\s+(?:com|org|net|io|co)|promo(?:\s*code)?|discount(?:\s*code)?|coupon|free (?:quote|trial|inspection|shipping)|no late fees|link(?:'?s)?\s+(?:is |are )?in (?:the )?(?:description|show notes|bio)|check (?:the )?(?:show notes|description)|enter to win|giveaway|patreon|subscribe (?:today|now|to (?:it|the podcast))|wherever you (?:get|listen to)(?: your)? podcasts?|(?:in|on|and) your podcast app|apple podcasts|on spotify|visit your local .{1,40}dealer|see (?:retailer|dealer) for .{0,25}details|download the .{1,30}app|try (?:it|.{1,35}) (?:for free|today)|learn more at|call (?:1[- ]?)?(?:800|888|877|866|855|844|833))\b|\b(?:search for|follow|listen to)\b[^.!?]{0,80}\bpodcast\b|\b[a-z0-9-]+\.(?:com|org|net|io|co|fm|ai|skin|app)\b|\b\d{1,2}\s*%\s*off\b|\$\d+\s*off\b/i;
 
-const COMMERCIAL_TEXT_SIGNAL =
-    /\b(?:dot\s+(?:com|org|net|io|co)|brought to you by|sponsored by|our sponsor|supporting the sponsors|this episode'?s sponsors|support (?:of the show |for (?:this|today'?s) (?:episode|show) )?(?:is )?(?:coming in|comes from)|promo(?:\s*code)?|discount(?:\s*code)?|coupon|free (?:quote|trial|inspection|shipping)|no late fees|link in (?:the )?(?:description|show notes|bio)|check the show notes|enter to win|giveaway|patreon|subscribe (?:today|now|to (?:it|the podcast))|wherever you (?:get|listen to)(?: your)? podcasts?|(?:in|on|and) your podcast app|apple podcasts|on spotify|visit your local .{1,40}dealer|see (?:retailer|dealer) for .{0,25}details|download the .{1,30}app|try (?:it|.{1,35}) (?:for free|today)|learn more at|call (?:1[- ]?)?(?:800|888|877|866|855|844|833))\b|\b(?:search for|follow|listen to)\b[^.!?]{0,80}\bpodcast\b|\b[a-z0-9-]+\.(?:com|org|net|io|co|fm|ai|skin|app)\b|\b\d{1,2}\s*%\s*off\b|\$\d+\s*off\b/i;
+const SOFT_SPONSOR_PHRASE_SIGNAL =
+    /\b(?:brought to you by|sponsored by|our sponsor|supporting the sponsors|this episode'?s sponsors|support (?:of the show |for (?:this|today'?s) (?:episode|show) )?(?:is )?(?:coming in|comes from))\b/i;
+
+const MAX_SOFT_ONLY_SPONSOR_DURATION_SECONDS = 35;
 
 const EMAIL_OUTREACH_PHRASE =
     /\b[A-Z][a-z]{1,15}(?:,\s*(?:he|she)'?s)?\s+at\s+[a-z0-9-]+\.(?:com|org|net|io|co|fm|ai|skin|app)\b(?!\s*(?:slash|\/))/g;
@@ -961,35 +887,80 @@ function sponsorConfirmedInDescription(
     podcastTitle: string | undefined
 ): boolean {
     if (!sponsor || !episodeDescription) return false;
-    const sponsorSection = formatSponsorsSummaryForRefinement(episodeDescription);
+    const { sponsors: sponsorSection } = parseEpisodeDescription(episodeDescription);
     if (!sponsorSection) return false;
 
-    const descLower = sponsorSection.toLowerCase();
-    const textLower = intervalText.toLowerCase();
-    const showLower = podcastTitle?.trim().toLowerCase() ?? "";
-
-    // Require sponsor-like context in description (URL or explicit sponsor header)
     const hasDescCommercialContext =
         /\b(?:sponsors?|#ad|promo|discount|https?:\/\/|[a-z0-9-]+\.(?:com|org|net|io|co|ai|to)\/)\b/i.test(
             sponsorSection
         );
     if (!hasDescCommercialContext) return false;
 
+    const descLower = sponsorSection.toLowerCase();
+    const textLower = intervalText.toLowerCase();
+    const showLower = podcastTitle?.trim().toLowerCase() ?? "";
+
     const candidates = sponsor
         .split(/[,;&/]+/)
         .map((s) => s.trim().toLowerCase())
-        .filter((s) => s.length >= 4 && s !== showLower);
+        .filter((s) => s.length >= 5 && s !== showLower);
 
     return candidates.some((cand) => {
         if (descLower.includes(cand) && textLower.includes(cand)) {
             return true;
         }
-        // Match multi-word sponsor names by significant tokens (e.g. "Drive with Jim Farley" vs "Drive w/ Jim Farley")
-        const tokens = cand.split(/\s+/).filter((t) => t.length >= 4 && !/^(?:with|from|this|that|your|show|podcast)$/.test(t));
+        const tokens = cand
+            .split(/\s+/)
+            .filter(
+                (t) =>
+                    t.length >= 4 &&
+                    !/^(?:with|from|this|that|your|show|podcast)$/.test(t)
+            );
         return (
             tokens.length >= 2 &&
             tokens.every((t) => descLower.includes(t) && textLower.includes(t))
         );
+    });
+}
+
+function sponsorMatchesEditorialChapter(
+    sponsor: string | undefined,
+    episodeDescription: string | undefined
+): boolean {
+    if (!sponsor || !episodeDescription) return false;
+    const { sponsors: sponsorSection, chapters } =
+        parseEpisodeDescription(episodeDescription);
+    if (!chapters) return false;
+
+    const chaptersNorm = chapters.toLowerCase().replace(/[^a-z0-9]+/g, " ");
+    const sponsorSectionNorm = (sponsorSection ?? "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, " ");
+
+    const candidates = sponsor
+        .split(/[,;&/]+/)
+        .map((s) => s.trim().toLowerCase().replace(/[^a-z0-9]+/g, " ").trim())
+        .filter((s) => s.length >= 4);
+
+    return candidates.some((cand) => {
+        if (sponsorSectionNorm.includes(cand)) {
+            return false;
+        }
+        if (chaptersNorm.includes(cand)) {
+            return true;
+        }
+        const tokens = cand
+            .split(/\s+/)
+            .filter(
+                (t) =>
+                    t.length >= 4 &&
+                    !/^(?:with|from|this|that|your|show|podcast|store|storage|company)$/.test(
+                        t
+                    )
+            );
+        if (tokens.length < 2) return false;
+        if (tokens.every((t) => sponsorSectionNorm.includes(t))) return false;
+        return tokens.every((t) => chaptersNorm.includes(t));
     });
 }
 
@@ -999,9 +970,6 @@ function intervalHasCommercialSignal(
     episodeDescription?: string,
     podcastTitle?: string
 ): boolean {
-    if (interval.adType === "dynamic_insertion") {
-        return true;
-    }
     const rawText = segments
         .filter(
             (s) => s.end > interval.startSeconds && s.start < interval.endSeconds
@@ -1011,374 +979,38 @@ function intervalHasCommercialSignal(
     const text = LISTENER_OUTREACH_CONTEXT.test(rawText)
         ? rawText.replace(EMAIL_OUTREACH_PHRASE, " ")
         : rawText;
-    if (COMMERCIAL_TEXT_SIGNAL.test(text)) {
+
+    if (HARD_COMMERCIAL_CTA_SIGNAL.test(text)) {
         return true;
     }
-    return sponsorConfirmedInDescription(
-        interval.sponsor,
-        text,
-        episodeDescription,
-        podcastTitle
+    if (
+        sponsorConfirmedInDescription(
+            interval.sponsor,
+            text,
+            episodeDescription,
+            podcastTitle
+        )
+    ) {
+        return true;
+    }
+    if (interval.adType === "dynamic_insertion") {
+        return !sponsorMatchesEditorialChapter(
+            interval.sponsor,
+            episodeDescription
+        );
+    }
+    const durationSeconds = interval.endSeconds - interval.startSeconds;
+    return (
+        durationSeconds <= MAX_SOFT_ONLY_SPONSOR_DURATION_SECONDS &&
+        SOFT_SPONSOR_PHRASE_SIGNAL.test(text) &&
+        !sponsorMatchesEditorialChapter(interval.sponsor, episodeDescription)
     );
-}
-
-function formatSponsorsSummaryForRefinement(
-    episodeDescription?: string
-): string | undefined {
-    if (!episodeDescription) return undefined;
-    const withoutChapters = episodeDescription.split(/\bCHAPTERS:\s*/i)[0].trim();
-    if (!withoutChapters) return undefined;
-    return withoutChapters.slice(0, 1000);
-}
-
-function buildIntervalRefinementPrompt(
-    podWindow: TranscriptWindow,
-    interval: AdInterval,
-    podcastTitle?: string,
-    episodeTitle?: string,
-    episodeDescription?: string,
-    repairError?: string,
-    jsonOnlyFallback: boolean = false
-): { system: string; user: string } {
-    const isDynamic = interval.adType === "dynamic_insertion";
-    const isPreRoll = interval.startSeconds <= 5;
-    const system = isDynamic
-        ? [
-              "You are refining the exact start and end segment boundaries of a dynamically inserted external broadcast commercial (`dynamic_insertion`) in this zoomed transcript slice.",
-              "External dynamic commercials VERY OFTEN start 1–6 lines BEFORE the brand is named—with a jingle, teaser question, or a stranger's first-person testimonial story ('I've grown up here...', 'This is [Name], owner of...'). They also often end with 1–2 closing tagline, product plug, or warranty/legal disclaimer lines AFTER the spoken URL.",
-              "CRITICAL: External dynamic commercials NEVER include the podcast hosts' show welcome ('Hello and welcome to...', 'Welcome back to...'), episode conversation, Q&A, trivia, case narration, or episode sign-offs ('Goodbye', 'See you next week'). NEVER extend into episode content or bridge across episode content between two separate ad breaks!",
-              "Rules:",
-              "1. Walk BACKWARD line-by-line from where the brand is named to the exact first sentence of this commercial's jingle, teaser, first-person testimonial story, or sponsor break bumper—stopping STRICTLY after any preceding host talk, narration, or sign-off.",
-              "2. Walk FORWARD only to the VERY LAST closing tagline, follow-up CTA, or warranty/legal disclaimer line of this commercial (e.g. 'Enjoy ...!', 'Check out ... to go further.', 'See retailer for warranty details.'), stopping STRICTLY before episode talk/welcome resumes.",
-              isPreRoll
-                  ? "3. This is a PRE-ROLL starting at [0:00]. Inspect every segment from #0 right up until the hosts greet listeners ('Hello and welcome...', 'Welcome back...'). Pre-rolls often stack 2–3 commercials back-to-back (including first-person customer stories whose brand name may be slightly misspelled before a .com URL)—emit EACH back-to-back pre-roll commercial separately and stop right BEFORE the hosts' welcome."
-                  : "3. If a DIFFERENT commercial or paid sponsor read touches this ad IMMEDIATELY back-to-back with ZERO episode talk between them, emit that adjacent ad as a SEPARATE object in `ad_intervals` with its own `sponsor` name. NEVER bridge across episode conversation, Q&A, or narration!",
-              "4. Identify each ad's exact `sponsor` brand name cleanly.",
-              `Respond strictly via the ${TOOL_NAME} tool (or valid JSON if tool invocation is disabled).`,
-          ].join("\n")
-        : [
-              "You are refining the exact start and end segment boundaries of a confirmed podcast ad break in this zoomed transcript slice.",
-              "Host-read ads and external podcast promos VERY OFTEN begin 1–5 lines BEFORE the sponsor or show name is mentioned—with an abrupt topic shift into an opening hook, rhetorical question, pop-culture joke lead-in, personal anecdote, thematic contrast setup, or break transition.",
-              "CRITICAL: `endSegmentId` is INCLUSIVE—STOP IMMEDIATELY after the ad's VERY LAST CTA, repeated closing URL/domain, spelling, tagline, or disclaimer sentence (e.g. 'Link is in the show notes.', 'That's [Show].', 'Slash [handle].', or a repeated closing URL like 'brand.com slash show.'). NEVER drop a final repeated URL/code line, NEVER extend `endSegmentId` into the next host question, Q&A, trivia, or case narration, and NEVER bridge across episode content between two separate ad breaks!",
-              "Rules for returning the refined `ad_intervals` array:",
-              "1. Walk BACKWARD line-by-line BEFORE the sponsor/show name to find the exact first sentence where the prior episode topic finishes and this ad's opening hook, rhetorical question, joke lead-in, personal story, or break transition begins. NEVER start on a pivot line like 'That's why I'm hooked on/love/use [Brand]' or 'That's where [Brand] comes in'—walk backward past the entire problem/anecdote monologue leading into that pivot (even if the anecdote mentions the show's own topic) without pulling in prior multi-host discussion.",
-              "2. Walk FORWARD through the VERY LAST closing CTA, repeated URL/domain line ('brand.com slash show.'), spelling, promo-code reminder, or disclaimer line of this ad, stopping STRICTLY BEFORE genuine episode conversation/narration/questions resume.",
-              "3. NEVER drop a back-to-back 2nd or 3rd sponsor read! If a DIFFERENT paid sponsor read, dynamic commercial, or external podcast promo touches this ad IMMEDIATELY back-to-back with ZERO episode conversation between them (even if Pass 1 only named the first sponsor), emit it as a SEPARATE object in `ad_intervals` with its own `sponsor` name (including its own opening hook and closing CTA). NEVER bridge across episode talk or Q&A!",
-              "4. First verify this zoomed window is genuinely a paid ad, sponsor read, or external podcast promo. Return an EMPTY `ad_intervals` array [] if it is a FALSE POSITIVE—for example: hosts sharing an editorial email asking listeners to submit questions, tips, or vehicles for review, inside jokes/parody shoutouts, or normal discussion with no paid offer or external show CTA.",
-              "5. If the Pass-1 range accidentally spans across unrelated episode discussion or an editorial shoutout alongside a genuine sponsor read, return ONLY the genuine advertisement interval(s) and exclude the unrelated conversation or editorial shoutout.",
-              `Respond strictly via the ${TOOL_NAME} tool (or valid JSON if tool invocation is disabled).`,
-          ].join("\n");
-
-    const sponsorContext = isDynamic
-        ? undefined
-        : formatSponsorsSummaryForRefinement(episodeDescription);
-    const hitHint = isPreRoll
-        ? `Pre-Roll Ad Block starting at [0:00] (Pass 1 detected "${interval.sponsor ?? "unknown"}"). Inspect EVERY line from #0 up to where the podcast hosts actually welcome listeners to the show—include ALL back-to-back pre-roll commercials and stop strictly BEFORE the hosts' welcome.`
-        : `Confirmed Sponsor(s): "${interval.sponsor ?? "unknown"}" (Pass-1 hit ends around ${formatSegmentTimestamp(interval.endSeconds)}; ${interval.reason}). Walk BACKWARD only to the exact abrupt topic-shift sentence where this ad's opening hook, testimonial, or story starts (do NOT pull in prior host discussion), include any immediately back-to-back 2nd sponsor in the same break even if Pass 1 missed its name, and stop each endSegmentId strictly INCLUSIVE of the ad's final CTA/tagline/disclaimer line—NEVER include the first sentence of resumed episode narration or Q&A.`;
-    const lines = [
-        podcastTitle ? `Show Name: ${podcastTitle}` : null,
-        episodeTitle ? `Episode Title: ${episodeTitle}` : null,
-        sponsorContext ? `Episode Sponsor Context: ${sponsorContext}` : null,
-        hitHint,
-        `Zoomed Transcript Window (segments #${podWindow.startSegmentId}..#${podWindow.endSegmentId}):`,
-        "",
-        podWindow.text,
-    ].filter((v): v is string => v !== null);
-
-    if (repairError) {
-        lines.push(
-            "",
-            jsonOnlyFallback
-                ? `Respond ONLY with raw JSON { "ad_intervals": [...] }. Previous error: ${repairError}`
-                : `Previous output failed validation (${repairError}). Fix and call ${TOOL_NAME} again.`
-        );
-    }
-
-    return { system, user: lines.join("\n") };
-}
-
-async function refineSingleIntervalBoundaries(
-    client: Pick<BedrockRuntimeClient, "send">,
-    modelId: string,
-    interval: AdInterval,
-    orderedSegments: TranscriptionSegment[],
-    segmentsById: Map<number, TranscriptionSegment>,
-    podcastTitle: string | undefined,
-    episodeTitle: string | undefined,
-    episodeDescription: string | undefined,
-    maxAttempts: number
-): Promise<{ intervals: AdInterval[]; usage: AdExtractionUsage }> {
-    const sliceStart = Math.max(0, interval.startSeconds - 45);
-    const sliceEnd = interval.endSeconds + 45;
-    const windowSegments = orderedSegments.filter(
-        (s) => s.end >= sliceStart && s.start <= sliceEnd
-    );
-    if (windowSegments.length === 0) {
-        return { intervals: [interval], usage: { inputTokens: 0, outputTokens: 0 } };
-    }
-
-    const podWindow: TranscriptWindow = {
-        windowIndex: 0,
-        startSegmentId: windowSegments[0].id,
-        endSegmentId: windowSegments[windowSegments.length - 1].id,
-        startSeconds: windowSegments[0].start,
-        endSeconds: windowSegments[windowSegments.length - 1].end,
-        text: windowSegments
-            .map(
-                (seg) =>
-                    `#${seg.id} [${formatSegmentTimestamp(seg.start)}]: ${seg.text.trim()}`
-            )
-            .join("\n"),
-    };
-
-    try {
-        const result = await invokeAdExtractionPromptLoop(
-            client,
-            modelId,
-            {
-                startSegmentId: podWindow.startSegmentId,
-                endSegmentId: podWindow.endSegmentId,
-            },
-            segmentsById,
-            2048,
-            maxAttempts,
-            "Boundary refinement failed",
-            (repairError, jsonOnlyFallback) =>
-                buildIntervalRefinementPrompt(
-                    podWindow,
-                    interval,
-                    podcastTitle,
-                    episodeTitle,
-                    episodeDescription,
-                    repairError,
-                    jsonOnlyFallback
-                )
-        );
-
-        // Trust Pass 2 when it explicitly rejects a zoomed window as a false positive (e.g. listener
-        // email outreach or passing banter) instead of reverting to the raw Pass-1 interval.
-        if (result.intervals.length === 0) {
-            return { intervals: [], usage: result.usage };
-        }
-
-        const overlapsOriginal = result.intervals.some(
-            (r) =>
-                r.endSeconds > interval.startSeconds &&
-                r.startSeconds < interval.endSeconds
-        );
-        if (!overlapsOriginal) {
-            return {
-                intervals: [interval, ...result.intervals],
-                usage: result.usage,
-            };
-        }
-
-        return result;
-    } catch {
-        return { intervals: [interval], usage: { inputTokens: 0, outputTokens: 0 } };
-    }
-}
-
-function buildOpeningPreRollPrompt(
-    openingWindow: TranscriptWindow,
-    podcastTitle?: string,
-    episodeTitle?: string,
-    repairError?: string,
-    jsonOnlyFallback: boolean = false
-): { system: string; user: string } {
-    const system = [
-        "You are checking ONLY the opening ~2 minutes of a podcast audio file for dynamically inserted pre-roll commercials or third-party broadcast spots.",
-        "Podcasters using dynamic ad insertion (DAI) often have 15–90 seconds of unrelated external brand commercials, jingles, or PSAs (e.g. Coca-Cola, Hilton, PayPal, FeedingAmerica.org, insurance/auto spots, podcast network promos) spliced at [00:00] BEFORE the hosts start the episode.",
-        "Mark ALL pre-roll commercial advertisements, broadcast PSAs, or explicit third-party sponsor spots starting at [00:00] before the hosts begin talking (`adType=\"dynamic_insertion\"` for external broadcast commercials, brand jingles like 'Enjoy Coca-Cola!', or PSAs even if NO website URL or promo code is spoken; `host_read` if a host reads a paid third-party sponsor spot right at the start).",
-        "STRICT EXCLUSIONS — Return an EMPTY `ad_intervals` array if the file begins directly with:",
-        "- Hosts introducing the podcast, themselves, guests, or today's episode topic (e.g. 'This is [Show Name]', 'Welcome to...', 'Welcome back...', 'I'm Matt', casual opening banter).",
-        "- A preview clip or normal episode conversation without a third-party advertiser.",
-        "Always start at `#0` if the very first line is part of an opening commercial, and stop `endSegmentId` immediately BEFORE the hosts begin the episode topic/greeting.",
-        `Respond strictly via the ${TOOL_NAME} tool (or valid JSON if tool invocation is disabled).`,
-    ].join("\n");
-
-    const lines = [
-        podcastTitle ? `Show Name: ${podcastTitle}` : null,
-        episodeTitle ? `Episode Title: ${episodeTitle}` : null,
-        `Opening Transcript (segments #${openingWindow.startSegmentId}..#${openingWindow.endSegmentId}):`,
-        "",
-        openingWindow.text,
-    ].filter((v): v is string => v !== null);
-
-    if (repairError) {
-        lines.push(
-            "",
-            jsonOnlyFallback
-                ? `Respond ONLY with raw JSON { "ad_intervals": [...] }. Previous error: ${repairError}`
-                : `Previous output failed validation (${repairError}). Fix and call ${TOOL_NAME} again.`
-        );
-    }
-
-    return { system, user: lines.join("\n") };
-}
-
-/**
- * Runs a focused Pass-2 pre-roll scan on the first ~2 minutes when Pass 1 missed
- * any early ad, catching external DAI jingles/PSAs masked by static 00:00 RSS chapters.
- */
-async function detectOpeningDynamicPreRoll(
-    client: Pick<BedrockRuntimeClient, "send">,
-    modelId: string,
-    orderedSegments: TranscriptionSegment[],
-    segmentsById: Map<number, TranscriptionSegment>,
-    podcastTitle: string | undefined,
-    episodeTitle: string | undefined,
-    maxAttempts: number,
-    maxEndSeconds: number = 150
-): Promise<{ intervals: AdInterval[]; usage: AdExtractionUsage }> {
-    const cutoff = Math.min(150, maxEndSeconds);
-    const openingSegments = orderedSegments
-        .filter((s) => s.start < cutoff && s.end <= cutoff + 2)
-        .slice(0, 50);
-    if (openingSegments.length === 0) {
-        return { intervals: [], usage: { inputTokens: 0, outputTokens: 0 } };
-    }
-
-    const openingWindow: TranscriptWindow = {
-        windowIndex: 0,
-        startSegmentId: openingSegments[0].id,
-        endSegmentId: openingSegments[openingSegments.length - 1].id,
-        startSeconds: openingSegments[0].start,
-        endSeconds: openingSegments[openingSegments.length - 1].end,
-        text: openingSegments
-            .map(
-                (seg) =>
-                    `#${seg.id} [${formatSegmentTimestamp(seg.start)}]: ${seg.text.trim()}`
-            )
-            .join("\n"),
-    };
-
-    try {
-        return await invokeAdExtractionPromptLoop(
-            client,
-            modelId,
-            {
-                startSegmentId: openingWindow.startSegmentId,
-                endSegmentId: openingWindow.endSegmentId,
-            },
-            segmentsById,
-            1024,
-            maxAttempts,
-            "Opening pre-roll detection failed",
-            (repairError, jsonOnlyFallback) =>
-                buildOpeningPreRollPrompt(
-                    openingWindow,
-                    podcastTitle,
-                    episodeTitle,
-                    repairError,
-                    jsonOnlyFallback
-                )
-        );
-    } catch {
-        return { intervals: [], usage: { inputTokens: 0, outputTokens: 0 } };
-    }
-}
-
-function buildClosingPostRollPrompt(
-    closingWindow: TranscriptWindow,
-    podcastTitle?: string,
-    episodeTitle?: string,
-    repairError?: string,
-    jsonOnlyFallback: boolean = false
-): { system: string; user: string } {
-    const system = [
-        "You are checking ONLY the final ~75 seconds of a podcast audio file for dynamically inserted post-roll commercials or external broadcast spots played AFTER the hosts finish the episode.",
-        "Podcasters using dynamic ad insertion (DAI) often have 15–60 seconds of unrelated external brand commercials, jingles, or PSAs spliced at the VERY END after the hosts sign off or outro music plays.",
-        "Mark ONLY genuine post-roll commercial advertisements, brand jingles, or third-party broadcast spots at the end (`adType=\"dynamic_insertion\"`), starting cleanly AFTER the hosts' final conversation/sign-off and ending at the final ad line.",
-        "STRICT EXCLUSIONS — Return an EMPTY `ad_intervals` array [] if the episode ends directly with:",
-        "- Normal episode conversation, narration, or host sign-offs ('Thanks for listening', 'See you next week', 'Goodbye') with NO external commercial afterward.",
-        `Respond strictly via the ${TOOL_NAME} tool (or valid JSON if tool invocation is disabled).`,
-    ].join("\n");
-
-    const lines = [
-        podcastTitle ? `Show Name: ${podcastTitle}` : null,
-        episodeTitle ? `Episode Title: ${episodeTitle}` : null,
-        `Closing Transcript (segments #${closingWindow.startSegmentId}..#${closingWindow.endSegmentId}):`,
-        "",
-        closingWindow.text,
-    ].filter((v): v is string => v !== null);
-
-    if (repairError) {
-        lines.push(
-            "",
-            jsonOnlyFallback
-                ? `Respond ONLY with raw JSON { "ad_intervals": [...] }. Previous error: ${repairError}`
-                : `Previous output failed validation (${repairError}). Fix and call ${TOOL_NAME} again.`
-        );
-    }
-
-    return { system, user: lines.join("\n") };
-}
-
-async function detectClosingDynamicPostRoll(
-    client: Pick<BedrockRuntimeClient, "send">,
-    modelId: string,
-    orderedSegments: TranscriptionSegment[],
-    segmentsById: Map<number, TranscriptionSegment>,
-    podcastTitle: string | undefined,
-    episodeTitle: string | undefined,
-    maxAttempts: number
-): Promise<{ intervals: AdInterval[]; usage: AdExtractionUsage }> {
-    if (orderedSegments.length === 0) {
-        return { intervals: [], usage: { inputTokens: 0, outputTokens: 0 } };
-    }
-    const lastEnd = orderedSegments[orderedSegments.length - 1].end;
-    const cutoff = Math.max(0, lastEnd - 75);
-    const closingSegments = orderedSegments
-        .filter((s) => s.end >= cutoff)
-        .slice(-35);
-    if (closingSegments.length === 0) {
-        return { intervals: [], usage: { inputTokens: 0, outputTokens: 0 } };
-    }
-
-    const closingWindow: TranscriptWindow = {
-        windowIndex: 0,
-        startSegmentId: closingSegments[0].id,
-        endSegmentId: closingSegments[closingSegments.length - 1].id,
-        startSeconds: closingSegments[0].start,
-        endSeconds: closingSegments[closingSegments.length - 1].end,
-        text: closingSegments
-            .map(
-                (seg) =>
-                    `#${seg.id} [${formatSegmentTimestamp(seg.start)}]: ${seg.text.trim()}`
-            )
-            .join("\n"),
-    };
-
-    try {
-        return await invokeAdExtractionPromptLoop(
-            client,
-            modelId,
-            {
-                startSegmentId: closingWindow.startSegmentId,
-                endSegmentId: closingWindow.endSegmentId,
-            },
-            segmentsById,
-            1024,
-            maxAttempts,
-            "Closing post-roll detection failed",
-            (repairError, jsonOnlyFallback) =>
-                buildClosingPostRollPrompt(
-                    closingWindow,
-                    podcastTitle,
-                    episodeTitle,
-                    repairError,
-                    jsonOnlyFallback
-                )
-        );
-    } catch {
-        return { intervals: [], usage: { inputTokens: 0, outputTokens: 0 } };
-    }
 }
 
 /**
  * Extracts and validates advertisement intervals from a normalized episode transcription
- * using AWS Bedrock Converse with strict schema enforcement and automatic repair retries.
+ * using a unified quote-anchored Bedrock Converse pipeline (coarse window pass + optional
+ * zoomed pod refinement using the same prompt and model).
  */
 export async function extractAdIntervals(
     transcription: NormalizedTranscription,
@@ -1408,7 +1040,7 @@ export async function extractAdIntervals(
     const totalUsage: AdExtractionUsage = { inputTokens: 0, outputTokens: 0 };
 
     for (const window of windows) {
-        const result = await extractWindowWithRetry(
+        const result = await invokeAdExtractionWindow(
             client,
             modelId,
             window,
@@ -1424,14 +1056,11 @@ export async function extractAdIntervals(
     }
 
     const minDurationSeconds = options.minDurationSeconds ?? 16.0;
-
-    // Keep Pass-1 minDuration lenient (5s) so Pass 2 can expand short DAI/tagline hits backward
-    // into their jingle/story hooks before enforcing the full 16s minimum duration post-Pass-2.
     const pass1MinDuration = refineBoundaries
         ? Math.min(5.0, minDurationSeconds)
         : minDurationSeconds;
 
-    const filteredPass1 = normalizeAndMergeAdIntervals(
+    const coarsePods = normalizeAndMergeAdIntervals(
         rawIntervals.filter((interval) =>
             intervalHasCommercialSignal(
                 orderedSegments,
@@ -1447,55 +1076,125 @@ export async function extractAdIntervals(
             mergeGapSeconds: 6.0,
             podcastTitle: options.podcastTitle,
             requireSponsor: true,
+            separateDynamicFromHost: refineBoundaries,
         }
     );
 
-    let finalRaw = filteredPass1;
+    let finalRaw = coarsePods;
     if (refineBoundaries) {
         const refinedList: AdInterval[] = [];
+
+        // Focused opening check (reusing the same refinement prompt) when Pass 1 didn't flag
+        // a [0:00] pre-roll, catching DAI jingles masked by static 00:00 RSS chapters.
         if (
-            !filteredPass1.some((i) => i.startSeconds <= 5) &&
+            !coarsePods.some((i) => i.startSeconds <= 5) &&
             orderedSegments.length > 0 &&
             orderedSegments[0].start < 45
         ) {
-            const firstPass1Start =
-                filteredPass1.length > 0 ? filteredPass1[0].startSeconds : 150;
-            const preRoll = await detectOpeningDynamicPreRoll(
-                client,
-                refinementModelId,
-                orderedSegments,
-                segmentsById,
-                options.podcastTitle,
-                options.episodeTitle,
-                maxAttemptsPerWindow,
-                firstPass1Start
-            );
-            refinedList.push(
-                ...preRoll.intervals.filter(
-                    (i) =>
-                        i.startSeconds <= 15 &&
-                        Boolean(normalizeSponsorName(i.sponsor))
-                )
-            );
-            totalUsage.inputTokens += preRoll.usage.inputTokens;
-            totalUsage.outputTokens += preRoll.usage.outputTokens;
+            const firstPodStart =
+                coarsePods.length > 0 ? coarsePods[0].startSeconds : 150;
+            const cutoff = Math.min(150, firstPodStart);
+            const openingSegments = orderedSegments
+                .filter((s) => s.start < cutoff && s.end <= cutoff + 2)
+                .slice(0, 50);
+            if (openingSegments.length > 0) {
+                const openingWindow: TranscriptWindow = {
+                    windowIndex: 0,
+                    startSegmentId: openingSegments[0].id,
+                    endSegmentId: openingSegments[openingSegments.length - 1].id,
+                    startSeconds: openingSegments[0].start,
+                    endSeconds: openingSegments[openingSegments.length - 1].end,
+                    text: formatTranscriptLines(openingSegments).join("\n"),
+                };
+                try {
+                    const preRoll = await invokeAdExtractionWindow(
+                        client,
+                        refinementModelId,
+                        openingWindow,
+                        segmentsById,
+                        options.podcastTitle,
+                        options.episodeTitle,
+                        undefined, // omit static 00:00 chapters on opening pre-roll check
+                        maxAttemptsPerWindow,
+                        "Opening Pre-Roll Check: inspect ONLY the opening lines starting at #0 BEFORE the hosts greet listeners ('Hello and welcome...', 'This is [Show Name]'). Emit any dynamically inserted external brand commercial/jingle/PSA starting at #0; return [] if the episode begins directly with the hosts or narration."
+                    );
+                    refinedList.push(
+                        ...preRoll.intervals.filter(
+                            (i) =>
+                                i.startSeconds <= 15 &&
+                                Boolean(normalizeSponsorName(i.sponsor))
+                        )
+                    );
+                    totalUsage.inputTokens += preRoll.usage.inputTokens;
+                    totalUsage.outputTokens += preRoll.usage.outputTokens;
+                } catch {
+                    // Best-effort pre-roll check
+                }
+            }
         }
-        for (const interval of filteredPass1) {
-            const refined = await refineSingleIntervalBoundaries(
-                client,
-                refinementModelId,
-                interval,
-                orderedSegments,
-                segmentsById,
-                options.podcastTitle,
-                options.episodeTitle,
-                options.episodeDescription,
-                maxAttemptsPerWindow
+
+        for (let idx = 0; idx < coarsePods.length; idx++) {
+            const pod = coarsePods[idx];
+            const prev = idx > 0 ? coarsePods[idx - 1] : undefined;
+            const next = idx + 1 < coarsePods.length ? coarsePods[idx + 1] : undefined;
+
+            // Clamp zoomed slice against adjacent pods so separate ad breaks can never bridge
+            const minStart = prev
+                ? Math.min(pod.startSeconds - 5, prev.endSeconds + 2)
+                : 0;
+            const maxEnd = next
+                ? Math.max(pod.endSeconds + 5, next.startSeconds - 2)
+                : Number.POSITIVE_INFINITY;
+
+            const sliceStart = Math.max(0, minStart, pod.startSeconds - 45);
+            const sliceEnd = Math.min(maxEnd, pod.endSeconds + 45);
+            const windowSegments = orderedSegments.filter(
+                (s) => s.end >= sliceStart && s.start <= sliceEnd
             );
-            refinedList.push(...refined.intervals);
-            totalUsage.inputTokens += refined.usage.inputTokens;
-            totalUsage.outputTokens += refined.usage.outputTokens;
+
+            if (windowSegments.length === 0) {
+                refinedList.push(pod);
+                continue;
+            }
+
+            const zoomWindow: TranscriptWindow = {
+                windowIndex: idx,
+                startSegmentId: windowSegments[0].id,
+                endSegmentId: windowSegments[windowSegments.length - 1].id,
+                startSeconds: windowSegments[0].start,
+                endSeconds: windowSegments[windowSegments.length - 1].end,
+                text: formatTranscriptLines(windowSegments).join("\n"),
+            };
+
+            const podHint =
+                pod.startSeconds <= 5
+                    ? `Pre-Roll Refinement (Pass 1 detected "${pod.sponsor ?? "unknown"}" at [0:00]): inspect every line from #0 up to where the podcast hosts greet listeners; include all back-to-back pre-roll ads (set adType="dynamic_insertion" for external broadcast commercials) and stop strictly before the hosts' welcome.`
+                    : pod.adType === "dynamic_insertion"
+                      ? `External Dynamic Commercial Refinement (adType="dynamic_insertion", Pass 1 detected "${pod.sponsor ?? "unknown"}" ending around ${formatSegmentTimestamp(pod.endSeconds)}): keep adType="dynamic_insertion", walk backward to the commercial's opening jingle/teaser/testimonial, include any immediately touching commercial/sponsor, and stop strictly on the commercial's closing tagline/CTA before resumed host talk or filler ('Well,', 'Yeah,').`
+                      : `Ad Break Boundary Refinement (Confirmed Sponsor(s): "${pod.sponsor ?? "unknown"}", Pass-1 hit ends around ${formatSegmentTimestamp(pod.endSeconds)}): walk BACKWARD past any opening hook, rhetorical question, personal story, or problem anecdote leading into pivot lines like "That's why I'm hooked on/all in on..." or "It's a podcast where..." until you reach the exact line where the prior show topic ended; include any back-to-back sponsor/commercial in this break; and stop endSegmentId strictly on the final CTA/URL/tagline/disclaimer (or return [] if this is a false positive).`;
+
+            try {
+                const refined = await invokeAdExtractionWindow(
+                    client,
+                    refinementModelId,
+                    zoomWindow,
+                    segmentsById,
+                    options.podcastTitle,
+                    options.episodeTitle,
+                    options.episodeDescription,
+                    maxAttemptsPerWindow,
+                    podHint
+                );
+                refinedList.push(...refined.intervals);
+                totalUsage.inputTokens += refined.usage.inputTokens;
+                totalUsage.outputTokens += refined.usage.outputTokens;
+            } catch {
+                refinedList.push(pod);
+            }
         }
+
+        // Focused closing check using the same unified prompt when no ad landed near EOF,
+        // catching post-roll DAI commercials spliced after host sign-offs / outro music.
         const totalEnd =
             orderedSegments.length > 0
                 ? orderedSegments[orderedSegments.length - 1].end
@@ -1505,23 +1204,45 @@ export async function extractAdIntervals(
             totalEnd >= 180 &&
             !refinedList.some((i) => i.endSeconds >= totalEnd - 45)
         ) {
-            const postRoll = await detectClosingDynamicPostRoll(
-                client,
-                refinementModelId,
-                orderedSegments,
-                segmentsById,
-                options.podcastTitle,
-                options.episodeTitle,
-                maxAttemptsPerWindow
-            );
-            refinedList.push(
-                ...postRoll.intervals.filter(
-                    (i) => Boolean(normalizeSponsorName(i.sponsor))
-                )
-            );
-            totalUsage.inputTokens += postRoll.usage.inputTokens;
-            totalUsage.outputTokens += postRoll.usage.outputTokens;
+            const closingSegments = orderedSegments
+                .filter((s) => s.end >= Math.max(0, totalEnd - 65))
+                .slice(-30);
+            if (closingSegments.length > 0) {
+                const closingWindow: TranscriptWindow = {
+                    windowIndex: coarsePods.length,
+                    startSegmentId: closingSegments[0].id,
+                    endSegmentId: closingSegments[closingSegments.length - 1].id,
+                    startSeconds: closingSegments[0].start,
+                    endSeconds: closingSegments[closingSegments.length - 1].end,
+                    text: formatTranscriptLines(closingSegments).join("\n"),
+                };
+                try {
+                    const postRoll = await invokeAdExtractionWindow(
+                        client,
+                        refinementModelId,
+                        closingWindow,
+                        segmentsById,
+                        options.podcastTitle,
+                        options.episodeTitle,
+                        options.episodeDescription,
+                        maxAttemptsPerWindow,
+                        "Closing Post-Roll Check: inspect ONLY the final ~65s for any dynamically inserted external brand commercial or jingle played AFTER the hosts' final sign-off or outro music ('♪♪'). Return [] if the episode ends directly with normal host conversation or sign-off."
+                    );
+                    refinedList.push(
+                        ...postRoll.intervals.filter(
+                            (i) =>
+                                i.adType === "dynamic_insertion" &&
+                                Boolean(normalizeSponsorName(i.sponsor))
+                        )
+                    );
+                    totalUsage.inputTokens += postRoll.usage.inputTokens;
+                    totalUsage.outputTokens += postRoll.usage.outputTokens;
+                } catch {
+                    // Best-effort post-roll check
+                }
+            }
         }
+
         finalRaw = refinedList.filter((interval) =>
             intervalHasCommercialSignal(
                 orderedSegments,

@@ -157,6 +157,8 @@ functions:
       AD_EXTRACTION_MODEL_ID: ${env:AD_EXTRACTION_MODEL_ID, 'us.amazon.nova-2-lite-v1:0'}
       AD_REFINEMENT_MODEL_ID: ${env:AD_REFINEMENT_MODEL_ID, 'us.amazon.nova-pro-v1:0'}
       AD_REMOVAL_MIN_CONFIDENCE: ${env:AD_REMOVAL_MIN_CONFIDENCE, 'low'}
+      WHISPER_MODEL_FILE: ${env:WHISPER_MODEL_FILE, 'ggml-small.en-tdrz.bin'}
+      WHISPER_TINYDIARIZE: ${env:WHISPER_TINYDIARIZE, 'true'}
       WHISPER_BEAM_SIZE: ${env:WHISPER_BEAM_SIZE, '1'}
       WHISPER_BEST_OF: ${env:WHISPER_BEST_OF, '1'}
     events:

@@ -3,7 +3,7 @@ import { NormalizedTranscription, TranscriptionSegment } from "../utils/audioChu
 import { AdInterval } from "../types/episode";
 
 /**
- * Live end-to-end tests of LLM ad extraction (AWS Bedrock) across 8 compact,
+ * Live end-to-end tests of LLM ad extraction (AWS Bedrock) across 9 compact,
  * representative podcast archetypes grounded in real Whisper transcripts:
  *
  *  1. Automotive Talk / Megaphone (THIS CAR POD! EP143):
@@ -596,6 +596,85 @@ const SCENARIOS: AdExtractionScenario[] = [
         protectedSpans: [
             { label: "Holiday cold-open & show intro", startSeconds: 0.0, endSeconds: 69.08 },
             { label: "NoirNet 2 story narration & in-story 'maze' metaphor", startSeconds: 230.96, endSeconds: 295.0 },
+        ],
+    },
+
+    {
+        name: "9. Real Flagged Regression (THIS CAR POD McLaren/Matt Farah: host reads + back-to-back DAI jingle + mid-roll DAI filler boundary + guest-business chapter trap)",
+        podcastTitle: "THIS CAR POD! with Doug DeMuro & Friends!",
+        episodeTitle: "McLaren Sues Gordon Murray! Ford GT41 Revealed! WhistlinDiesel Koenigsegg! THIS CAR POD!",
+        episodeDescription:
+            "Thank you to our sponsors! " +
+            "Undrdog - Our listeners get up to 30% off their entire order at https://Undrdog.com " +
+            "Ethos - Protect your family with life insurance from Ethos. Get up to $3 million in coverage at https://ethos.com/CARS " +
+            "CHAPTERS: 00:00:00 Matt Farah is Here! 00:11:29 Undrdog 00:12:25 Ethos 00:13:19 New Ford GT41! 00:54:32 Westside Collector Car Storage Expansion",
+        transcription: buildTranscription([
+            // Show discussion before ad break (0 - 30)
+            [0.0, 12.0, "Hello and welcome to this car pod. I'm Nick and Matt Farah of Westside Collector Car Storage fame is sitting right here in our studio."],
+            [12.0, 24.0, "McLaren is suing Gordon Murray while trying to sell the W1, which is way less desirable."],
+            [24.0, 30.0, "Yeah, they're thinking if it's three people who cares, well now it's twenty."],
+            // Stacked Host Read #1 (Undrdog 30-75) + Host Read #2 (Ethos 75-128) + Dynamic Insertion (Coca-Cola 128-151)
+            [30.0, 36.0, "Go check the tag on the shirt you're wearing right now. Seriously, I'll wait. Does it say polyester?"],
+            [36.0, 48.0, "Then you're basically wearing a melted down plastic bottle. That's why I'm all in on Underdog. They built their own fabric called DuraFlow."],
+            [48.0, 62.0, "Every T comes with a lifetime warranty, and over 500,000 guys have already switched. For a limited time only, our listeners are getting up to 30% off at underdog.com."],
+            [62.0, 75.0, "That's undrdog.com for up to 30% off. After you purchase they'll ask where you heard about them, please support our show and tell them we sent you."],
+            [75.0, 86.0, "We talk a lot on the show about protecting our cars, paint protection film, detailing, but when my Lamborghini started shooting flames it hit me."],
+            [86.0, 96.0, "The thing I really need to look after isn't in the garage, it's my family. So I got life insurance. Ethos makes life insurance fast and easy, 100% online."],
+            [96.0, 114.0, "There's no medical exam. You can get up to $3 million in coverage and some policies are as low as 30 bucks a month."],
+            [114.0, 124.0, "Take 10 minutes to get covered today with life insurance through ethos. Get your free quote at ethos.com slash cars. That's E-T-H-O-S dot com slash cars."],
+            [124.0, 128.0, "Application times may vary, rates may vary."],
+            [128.0, 133.0, "Want to know the secret to making every holiday party better?"],
+            [133.0, 136.0, "Bring delicious ice cold Coca-Cola to the table."],
+            [136.0, 141.0, "Because while everyone celebrates the season a little differently, there's one thing everyone can agree on."],
+            [141.0, 147.0, "Coca-Cola is the ultimate crowd pleaser, bringing delicious refreshing taste to every meal and extra joy to every holiday gathering."],
+            [147.0, 151.0, "Bring the joy this season. Enjoy Coca-Cola."],
+            // Resumed show talk (151 - 185)
+            [151.0, 160.0, "Uh, Ford GT41, you pumped for this? Ford's going back to Le Mans!"],
+            [160.0, 173.0, "Every car company all the way up to Ferrari and Lamborghini and Aston Martin makes good cars and bad cars."],
+            [173.0, 185.0, "So I could find you a good car and a bad car from almost any company. Give us a good car from Aston Martin."],
+            // Mid-roll DAI (Coca-Cola 185 - 207.5) followed immediately by filler words & Aston Martin answer
+            [185.0, 190.0, "We want to know the secret to making every holiday party better."],
+            [190.0, 194.0, "Bring delicious ice cold Coca-Cola to the table."],
+            [194.0, 199.0, "Because while everyone celebrates the season a little differently, there's one thing everyone can agree on."],
+            [199.0, 205.0, "Coca-Cola is the ultimate crowd pleaser, bringing delicious refreshing taste to every meal and extra joy to every holiday gathering."],
+            [205.0, 206.5, "Bring the joy this season."],
+            [206.5, 207.5, "I'm going to enjoy Coca Cola."],
+            [207.5, 210.4, "Well,"],
+            [210.4, 212.5, "no, no, no, yeah,"],
+            [212.5, 215.0, "the Valhalla is really, really cool."],
+            [215.0, 224.0, "I like Valhalla a lot. I happen to think the DBX S is a very good product, though overpriced like many Aston Martins."],
+            // Editorial guest-business chapter (224 - 310) — playful "brought to you by" gag, NO URL/code/offer -> MUST NOT be marked as an ad!
+            [224.0, 232.0, "Okay, it's time for the talk cars segment, which of course is brought to you by West Side Collector Car Store. Hey!"],
+            [232.0, 244.0, "West Side Collector Car Storage. If you want to store your car on the West Side, there's no better place. Space and time. We offer space and we offer time."],
+            [244.0, 258.0, "You live in Los Angeles, space is an extreme premium, so we have a concierge service where you can have your car washed, fueled, and ready."],
+            [258.0, 270.0, "Can I call you and say I am bored, I need someone to talk to? They provide therapy. We can do pickup and delivery, not San Diego."],
+            [270.0, 286.0, "I wanna talk about Westside collector car storage is expanding. Yay! We are doubling the size of our South Bay facility, adding 80 spaces and new offices."],
+            [286.0, 300.0, "Are you at capacity? We've been sold out down there. How many people work with you? Ten across both stores, three full time and a floater."],
+            [300.0, 310.0, "How far is it from the tall one? Eight and a half miles, about 20 minutes with no traffic."],
+        ]),
+        expectedAds: [
+            {
+                label: "Back-to-back Undrdog + Ethos + dynamic Coca-Cola (must NOT drop Coca-Cola!)",
+                startSeconds: 30.0,
+                endSeconds: 151.0,
+                maxStartErrorSeconds: 5,
+                maxEndErrorSeconds: 3,
+                expectedSponsors: ["ethos", "coca-cola"],
+            },
+            {
+                label: "Mid-roll dynamic Coca-Cola (must stop before 'Well, no, no, no, yeah, the Valhalla...')",
+                startSeconds: 185.0,
+                endSeconds: 207.5,
+                maxStartErrorSeconds: 3,
+                maxEndErrorSeconds: 2,
+                expectedSponsors: ["coca-cola"],
+            },
+        ],
+        protectedSpans: [
+            { label: "Show intro & McLaren discussion", startSeconds: 0.0, endSeconds: 29.0 },
+            { label: "Ford GT41 & Aston Martin setup", startSeconds: 152.0, endSeconds: 184.0 },
+            { label: "Resumed Aston Martin Valhalla answer", startSeconds: 210.0, endSeconds: 223.0 },
+            { label: "Guest Matt Farah Westside Collector Car Storage editorial chapter", startSeconds: 224.0, endSeconds: 310.0 },
         ],
     },
 ];

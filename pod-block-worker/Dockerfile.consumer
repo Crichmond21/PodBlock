@@ -64,6 +64,16 @@ RUN ARCH="${TARGETARCH:-$(uname -m)}" && \
     fi && \
     cmake --build build --target whisper-cli -j --config Release
 
+FROM --platform=$BUILDPLATFORM public.ecr.aws/lambda/nodejs:20 AS whisper-model
+
+ARG WHISPER_MODEL_FILE=ggml-small.en-tdrz.bin
+ARG WHISPER_MODEL_URL=https://huggingface.co/akashmjn/tinydiarize-whisper.cpp/resolve/main/ggml-small.en-tdrz.bin
+ARG WHISPER_MODEL_SHA256=ceac3ec06d1d98ef71aec665283564631055fd6129b79d8e1be4f9cc33cc54b4
+
+WORKDIR /models
+RUN curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "${WHISPER_MODEL_URL}" -o "/models/${WHISPER_MODEL_FILE}" && \
+    echo "${WHISPER_MODEL_SHA256}  /models/${WHISPER_MODEL_FILE}" | sha256sum -c -
+
 FROM public.ecr.aws/lambda/nodejs:20
 
 # libgomp is required at runtime by OpenMP-enabled whisper-cli
@@ -71,7 +81,7 @@ RUN dnf install -y libgomp && dnf clean all
 
 COPY --from=prod-deps /var/task/node_modules ${LAMBDA_TASK_ROOT}/node_modules
 COPY --from=whisper-builder /build/whisper.cpp/build/bin/whisper-cli ${LAMBDA_TASK_ROOT}/node_modules/nodejs-whisper/cpp/whisper.cpp/build/bin/whisper-cli
-COPY models/ggml-base.en.bin ${LAMBDA_TASK_ROOT}/node_modules/nodejs-whisper/cpp/whisper.cpp/models/
+COPY --from=whisper-model /models/ggml-small.en-tdrz.bin ${LAMBDA_TASK_ROOT}/node_modules/nodejs-whisper/cpp/whisper.cpp/models/ggml-small.en-tdrz.bin
 COPY --from=ts-builder /var/task/dist/ ${LAMBDA_TASK_ROOT}/
 
 WORKDIR /var/task

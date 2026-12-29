@@ -159,6 +159,39 @@ describe("audioChunker", () => {
         ]);
     });
 
+    it("preserves tinydiarize speaker_turn_next flags across normalization and chunk merging", () => {
+        const chunk0 = {
+            transcription: [
+                {
+                    offsets: { from: 0, to: 3000 },
+                    text: " Host A speaking.",
+                    speaker_turn_next: true,
+                },
+                {
+                    offsets: { from: 3000, to: 6000 },
+                    text: " Host B replies.",
+                    speaker_turn_next: false,
+                },
+            ],
+        };
+        const chunk1 = {
+            transcription: [
+                {
+                    offsets: { from: 0, to: 4000 },
+                    text: " Still Host B.",
+                    speaker_turn_next: true,
+                },
+            ],
+        };
+
+        const merged = mergeTranscriptions([chunk0, chunk1], [6, 4]);
+        expect(merged.segments).toEqual([
+            { id: 0, start: 0, end: 3, text: "Host A speaking.", speakerTurnNext: true },
+            { id: 1, start: 3, end: 6, text: "Host B replies." },
+            { id: 2, start: 6, end: 10, text: "Still Host B.", speakerTurnNext: true },
+        ]);
+    });
+
     it("normalizes whisper.cpp -oj JSON output falling back to timestamps", () => {
         const raw = {
             transcription: [
