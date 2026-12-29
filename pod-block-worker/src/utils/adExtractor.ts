@@ -604,8 +604,17 @@ const AD_LEAD_IN_PATTERNS: RegExp[] = [
 const AD_CLOSING_TAIL_PATTERNS: RegExp[] = [
     /^(?:slash|\/)\s+/i,
     /\b(?:link is in the show notes|check the show notes|terms (?:and conditions )?apply|rates may vary|see (?:retailer|dealer) for .{0,25}details)\b/i,
-    /^(?:that'?s|enjoy|check out|visit|try|go to|learn more at)\b/i,
+    /^(?:(?:again,?\s+)?that'?s|enjoy|check out|visit|try|go to|learn more at)\b/i,
 ];
+
+const STANDALONE_CLOSING_URL_OR_CODE =
+    /^(?:(?:again,?\s+)?(?:that'?s\s+|at\s+)?)?(?:[a-z0-9-]+(?:\.[a-z0-9-]+)*\s*(?:\.|dot\s+)(?:com|org|net|io|co|fm|ai|skin|app|to)|(?:[A-Za-z]-){2,}[A-Za-z]\.(?:com|org|net|io|co|fm|ai))\s*(?:\/|slash\b)|^(?:(?:again,?\s+)?(?:use\s+|with\s+|enter\s+)?(?:promo|discount|offer)\s*code\b|code\s+[a-z0-9-]+(?:\s+for\b|[.,!?]*$))/i;
+
+const SPONSOR_CLOSING_SIGNAL =
+    /\b(?:[a-z0-9-]+\.(?:com|org|net|io|co|fm|ai|skin|app|to)|dot\s+(?:com|org|net|io|co|fm|ai)|(?:promo|discount|offer)?\s*code\b|(?:[A-Za-z]-){2,}[A-Za-z])\b/i;
+
+const RESUMED_CONTENT_OPENER =
+    /^(?:here'?s|next question|now,?\s|so,?\s+(?:this week|anyway)|back at|on the morning|welcome\b|hello\b)/i;
 
 function snapEndSegmentToClosingCta(
     segmentsById: Map<number, TranscriptionSegment>,
@@ -648,6 +657,13 @@ function snapEndSegmentToClosingCta(
         if (nextSeg.end - nextSeg.start > 12) break;
 
         const nextTrimmed = nextSeg.text.trim();
+        if (
+            LISTENER_OUTREACH_CONTEXT.test(nextTrimmed) ||
+            nextTrimmed.search(EMAIL_OUTREACH_PHRASE) !== -1
+        ) {
+            break;
+        }
+
         const nextLower = nextTrimmed.toLowerCase();
         const matchesClosingPattern = AD_CLOSING_TAIL_PATTERNS.some((re) =>
             re.test(nextTrimmed)
@@ -656,16 +672,25 @@ function snapEndSegmentToClosingCta(
             nextLower.includes(tok)
         );
 
-        // Extend into a short trailing disclaimer/URL continuation directly, or into a
-        // short closing tagline ("Check out Claude Pro...", "That's Drive with Jim Farley.")
-        // when it also echoes the sponsor name.
+        // Extend into a short trailing disclaimer/URL/code repeat directly, or into a
+        // short closing tagline/URL/spelling line ("Check out Claude Pro...",
+        // "That's Drive with Jim Farley.", "Mazehq.com slash darknet.") when it also
+        // echoes the sponsor name and does not open resumed show conversation.
         const isUnambiguousTail =
             /^(?:slash|\/)\s+/i.test(nextTrimmed) ||
             /\b(?:link is in the show notes|check the show notes|terms (?:and conditions )?apply|rates may vary|see (?:retailer|dealer) for .{0,25}details|subscribe\s+(?:today|now)|wherever you (?:get|listen to)(?: your)? podcasts?)\b/i.test(
                 nextTrimmed
-            );
+            ) ||
+            (nextTrimmed.length <= 90 &&
+                STANDALONE_CLOSING_URL_OR_CODE.test(nextTrimmed));
 
-        if (isUnambiguousTail || (matchesClosingPattern && mentionsSponsor)) {
+        const isSponsorEchoTail =
+            mentionsSponsor &&
+            nextTrimmed.length <= 100 &&
+            !RESUMED_CONTENT_OPENER.test(nextTrimmed) &&
+            (matchesClosingPattern || SPONSOR_CLOSING_SIGNAL.test(nextTrimmed));
+
+        if (isUnambiguousTail || isSponsorEchoTail) {
             bestSeg = nextSeg;
         } else {
             break;
@@ -1034,10 +1059,10 @@ function buildIntervalRefinementPrompt(
         : [
               "You are refining the exact start and end segment boundaries of a confirmed podcast ad break in this zoomed transcript slice.",
               "Host-read ads and external podcast promos VERY OFTEN begin 1–5 lines BEFORE the sponsor or show name is mentioned—with an abrupt topic shift into an opening hook, rhetorical question, pop-culture joke lead-in, personal anecdote, thematic contrast setup, or break transition.",
-              "CRITICAL: `endSegmentId` is INCLUSIVE—STOP IMMEDIATELY after the ad's final CTA/URL/tagline/disclaimer sentence (e.g. 'Link is in the show notes.', 'That's [Show].', 'Slash [handle].'). NEVER extend `endSegmentId` into the next host question, Q&A, trivia, or case narration, and NEVER bridge across episode content between two separate ad breaks!",
+              "CRITICAL: `endSegmentId` is INCLUSIVE—STOP IMMEDIATELY after the ad's VERY LAST CTA, repeated closing URL/domain, spelling, tagline, or disclaimer sentence (e.g. 'Link is in the show notes.', 'That's [Show].', 'Slash [handle].', or a repeated closing URL like 'brand.com slash show.'). NEVER drop a final repeated URL/code line, NEVER extend `endSegmentId` into the next host question, Q&A, trivia, or case narration, and NEVER bridge across episode content between two separate ad breaks!",
               "Rules for returning the refined `ad_intervals` array:",
               "1. Walk BACKWARD line-by-line BEFORE the sponsor/show name to find the exact first sentence where the prior episode topic finishes and this ad's opening hook, rhetorical question, joke lead-in, personal story, or break transition begins. NEVER start on a pivot line like 'That's why I'm hooked on/love/use [Brand]' or 'That's where [Brand] comes in'—walk backward past the entire problem/anecdote monologue leading into that pivot (even if the anecdote mentions the show's own topic) without pulling in prior multi-host discussion.",
-              "2. Walk FORWARD only through the VERY LAST closing CTA, URL continuation ('Slash ...'), promo reminder, or disclaimer line of this ad, stopping STRICTLY BEFORE genuine episode conversation/questions resume.",
+              "2. Walk FORWARD through the VERY LAST closing CTA, repeated URL/domain line ('brand.com slash show.'), spelling, promo-code reminder, or disclaimer line of this ad, stopping STRICTLY BEFORE genuine episode conversation/narration/questions resume.",
               "3. NEVER drop a back-to-back 2nd or 3rd sponsor read! If a DIFFERENT paid sponsor read, dynamic commercial, or external podcast promo touches this ad IMMEDIATELY back-to-back with ZERO episode conversation between them (even if Pass 1 only named the first sponsor), emit it as a SEPARATE object in `ad_intervals` with its own `sponsor` name (including its own opening hook and closing CTA). NEVER bridge across episode talk or Q&A!",
               "4. First verify this zoomed window is genuinely a paid ad, sponsor read, or external podcast promo. Return an EMPTY `ad_intervals` array [] if it is a FALSE POSITIVE—for example: hosts sharing an editorial email asking listeners to submit questions, tips, or vehicles for review, inside jokes/parody shoutouts, or normal discussion with no paid offer or external show CTA.",
               "5. If the Pass-1 range accidentally spans across unrelated episode discussion or an editorial shoutout alongside a genuine sponsor read, return ONLY the genuine advertisement interval(s) and exclude the unrelated conversation or editorial shoutout.",

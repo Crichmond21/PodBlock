@@ -291,4 +291,86 @@ describe("audioStitcher", () => {
         expect(pickClosestSilenceMidpoint(10, silences, 2.0)).toBe(9.2);
         expect(pickClosestSilenceMidpoint(10, [silences[1]], 2.0)).toBeUndefined();
     });
+
+    it("snaps endSeconds forward across a post-ad sponsor music fade-out only when speech does not resume yet", async () => {
+        const ads = [
+            {
+                startSeconds: 87.0,
+                endSeconds: 213.2,
+                confidence: "high" as const,
+                adType: "host_read" as const,
+                sponsor: "Incogni, Maze",
+                reason: "Host reads with sponsor music bed",
+            },
+        ];
+        const speechSegments = [
+            { start: 66.72, end: 69.08, text: "This is Noirnet Diaries." },
+            { start: 209.92, end: 213.2, text: "Mazehq.com slash darknet." },
+            { start: 214.0, end: 215.2, text: "♪♪" }, // pure music marker must be ignored
+            { start: 230.96, end: 244.36, text: "It's a cold and dark Friday afternoon in December." },
+        ];
+
+        const detectMock = jest.fn(async (_path: string, center: number) => {
+            if (Math.abs(center - 87.0) < 1) {
+                return [
+                    { startSeconds: 86.6, endSeconds: 87.09, midpointSeconds: 86.845, durationSeconds: 0.49 },
+                ];
+            }
+            // Initial ±2.75s probe around 213.20 finds no silence because sponsor music bed fades out until 215.2s
+            if (Math.abs(center - 213.2) < 1) {
+                return [];
+            }
+            // Forward fade-out probe finds silence at 215.2..216.4 (midpoint 215.8) and later pause at 218.0
+            return [
+                { startSeconds: 215.2, endSeconds: 216.4, midpointSeconds: 215.8, durationSeconds: 1.2 },
+                { startSeconds: 217.8, endSeconds: 218.2, midpointSeconds: 218.0, durationSeconds: 0.4 },
+            ];
+        });
+
+        const snapped = await snapAdIntervalsToSilence("audio.mp3", 2233.47, ads, {
+            maxSnapSeconds: 2.0,
+            maxFadeOutSnapSeconds: 5.0,
+            speechSegments,
+            detectSilenceFn: detectMock,
+        });
+
+        expect(snapped[0].startSeconds).toBe(86.845);
+        expect(snapped[0].endSeconds).toBe(215.8);
+    });
+
+    it("does NOT extend endSeconds into resumed episode speech when next spoken segment starts immediately", async () => {
+        const ads = [
+            {
+                startSeconds: 80.0,
+                endSeconds: 154.9,
+                confidence: "high" as const,
+                adType: "host_read" as const,
+                sponsor: "TrueCar",
+                reason: "Host read ending right before Q&A",
+            },
+        ];
+        const speechSegments = [
+            { start: 149.3, end: 154.9, text: "Link is in the show notes." },
+            { start: 155.1, end: 162.9, text: "Here's a good question for Nick." },
+        ];
+
+        const detectMock = jest.fn(async (_path: string, center: number) => {
+            if (Math.abs(center - 154.9) < 1) {
+                // Only silence is 2.8s later inside Nick's resumed Q&A — must NOT snap to it
+                return [
+                    { startSeconds: 157.5, endSeconds: 157.9, midpointSeconds: 157.7, durationSeconds: 0.4 },
+                ];
+            }
+            return [];
+        });
+
+        const snapped = await snapAdIntervalsToSilence("audio.mp3", 3600, ads, {
+            maxSnapSeconds: 2.0,
+            maxFadeOutSnapSeconds: 5.0,
+            speechSegments,
+            detectSilenceFn: detectMock,
+        });
+
+        expect(snapped[0].endSeconds).toBe(154.9);
+    });
 });

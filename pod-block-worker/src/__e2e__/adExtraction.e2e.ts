@@ -3,7 +3,7 @@ import { NormalizedTranscription, TranscriptionSegment } from "../utils/audioChu
 import { AdInterval } from "../types/episode";
 
 /**
- * Live end-to-end tests of LLM ad extraction (AWS Bedrock) across 6 compact,
+ * Live end-to-end tests of LLM ad extraction (AWS Bedrock) across 8 compact,
  * representative podcast archetypes grounded in real Whisper transcripts:
  *
  *  1. Automotive Talk / Megaphone (THIS CAR POD! EP143):
@@ -539,6 +539,63 @@ const SCENARIOS: AdExtractionScenario[] = [
             { label: "Direct show start (no pre-roll DAI)", startSeconds: 0.0, endSeconds: 35.0 },
             { label: "Weight savings & Puma Q&A", startSeconds: 156.0, endSeconds: 204.0 },
             { label: "OEM consultant Q&A & sign-off (no post-roll DAI)", startSeconds: 252.5, endSeconds: 290.0 },
+        ],
+    },
+
+    {
+        name: "8. Real Flagged Regression (Darknet Diaries 184: holiday cold-open trap + Incogni/Maze back-to-back ending on standalone repeated URL + in-story 'maze' trap)",
+        podcastTitle: "Darknet Diaries",
+        episodeTitle: "184: NoirNet 2",
+        episodeDescription:
+            "A holiday special: NoirNet 2. The office is empty, but someone is still inside the company's servers. " +
+            "Sponsors This episode is sponsored by Incogni. Get 60 percent off an annual plan with code DARKNET at incogni.com/darknet. " +
+            "Support for this show comes from Maze. Check out Maze at https://mazehq.com/darknet .",
+        transcription: buildTranscription([
+            // Holiday cold-open (0 - 69.08) — must NOT be flagged as pre-roll DAI!
+            [0.0, 2.6, "Isn't Christmas season such a lovely time of year?"],
+            [2.6, 5.68, "Fireplaces roaring, decorations all over town,"],
+            [5.68, 8.32, "fairy lights twinkling, there's music in the air."],
+            [8.32, 16.28, "Just such a nice time to get some hot cocoa and put on some warm socks and get all cozy in your favorite chair."],
+            [18.96, 25.16, "But the internet doesn't take breaks. It's always on and somehow threat actors can sense when staff is low."],
+            [33.86, 40.44, "This is Noir Net 2. We did one of these before. It's a fun holiday bonus episode."],
+            [57.88, 66.72, "These are true stories from the dark side of the internet. I'm Jack Ressider."],
+            [66.72, 69.08, "This is Noirnet Diaries."],
+            // Back-to-back host reads: Incogni (87.0 - 152.16) + Maze (152.16 - 213.20)
+            [87.0, 89.64, "This episode is sponsored by Incogny."],
+            [89.64, 96.96, "Many of the attack stories we cover start with one thing, recon. Before a phishing attack, someone is looking up their target."],
+            [96.96, 105.12, "Data brokers make that easy, collecting and selling home addresses, phone numbers, and family details to anyone, from stalkers to scammers."],
+            [105.12, 116.8, "Incogny breaks that cycle by automating legal removal requests across 420 data brokers and resubmitting them every 30 to 60 days, so your info stays offline."],
+            [132.72, 135.92, "They can't harm you if they can't find you."],
+            [135.92, 142.64, "Get 60% off an annual plan with code darknet at incogny.com."],
+            [142.64, 149.14, "Again, that's I-N-C-O-G-N-I.com slash darknet, code darknet."],
+            [149.14, 152.16, "Completely risk free with a 30 day money back guarantee."],
+            [152.16, 160.0, "This episode is sponsored by Maze."],
+            [160.0, 171.08, "You might have noticed a pattern in the attack stories we cover. A lot of them start with a major, but easy to overlook mistake."],
+            [176.08, 185.36, "And that's why my pals at Mays built a modern approach to application security. They use AI agents that understand your code, your cloud, and your business."],
+            [195.52, 200.96, "And they'll find sneaky flaws other tools miss, then they hand the fix straight to your developer."],
+            [200.96, 207.28, "or even your coding agents, check out maze at mazehq.com slash darknet."],
+            [207.28, 209.92, "That's maze spelled M-A-Z-E."],
+            [209.92, 213.2, "Mazehq.com slash darknet."],
+            // 17.76s music gap -> Story narration resumes with in-story "maze" mentions (230.96 - 295.0)
+            [230.96, 244.36, "It's a cold and dark Friday afternoon in December."],
+            [244.36, 252.44, "Heavy snow forecasted for tonight. The kind that makes you worry about how strong your roof is."],
+            [252.44, 265.0, "The holidays start tomorrow. My team is looking forward to a company-wide two-week break."],
+            [265.0, 278.0, "Tracking lateral movement through our logs felt like solving a maze in the dark."],
+            [278.0, 295.0, "Sooner or later, we'll make it out of this maze, I told myself, as I shut down the compromised server."],
+        ]),
+        expectedAds: [
+            {
+                label: "Back-to-back Incogni + Maze (must include final 'Mazehq.com slash darknet.' at 213.20s)",
+                startSeconds: 87.0,
+                endSeconds: 213.2,
+                maxStartErrorSeconds: 3,
+                maxEndErrorSeconds: 1.5,
+                expectedSponsors: ["incogn", "maze"],
+            },
+        ],
+        protectedSpans: [
+            { label: "Holiday cold-open & show intro", startSeconds: 0.0, endSeconds: 69.08 },
+            { label: "NoirNet 2 story narration & in-story 'maze' metaphor", startSeconds: 230.96, endSeconds: 295.0 },
         ],
     },
 ];

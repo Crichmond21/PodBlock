@@ -1747,4 +1747,84 @@ describe("adExtractor", () => {
         });
         expect(result.ad_intervals).toEqual([]);
     });
+
+    it("snaps endSegmentId across trailing standalone closing URL/promo-code repeats without bleeding into resumed show content or outreach", async () => {
+        const trans: NormalizedTranscription = {
+            durationSeconds: 300,
+            text: "This episode is sponsored by Maze. Check out maze at mazehq.com slash darknet. That's maze spelled M-A-Z-E. Mazehq.com slash darknet. It's a cold and dark Friday afternoon in December.",
+            segments: [
+                {
+                    id: 0,
+                    start: 152.16,
+                    end: 207.28,
+                    text: "This episode is sponsored by Maze. Check out maze at mazehq.com slash darknet.",
+                },
+                {
+                    id: 1,
+                    start: 207.28,
+                    end: 209.92,
+                    text: "That's maze spelled M-A-Z-E.",
+                },
+                {
+                    id: 2,
+                    start: 209.92,
+                    end: 213.2,
+                    text: "Mazehq.com slash darknet.",
+                },
+                {
+                    id: 3,
+                    start: 213.5,
+                    end: 225.0,
+                    text: "Send us an email at tips at darknetdiaries.com with your story.",
+                },
+                {
+                    id: 4,
+                    start: 230.96,
+                    end: 244.36,
+                    text: "It's a cold and dark Friday afternoon in December.",
+                },
+            ],
+        };
+
+        const mockClient = {
+            send: jest.fn().mockResolvedValueOnce({
+                stopReason: "tool_use",
+                usage: { inputTokens: 150, outputTokens: 45 },
+                output: {
+                    message: {
+                        role: "assistant",
+                        content: [
+                            {
+                                toolUse: {
+                                    toolUseId: "p1-maze-early-stop",
+                                    name: "record_ad_intervals",
+                                    input: {
+                                        ad_intervals: [
+                                            {
+                                                startSegmentId: 0,
+                                                endSegmentId: 2, // splitSegmentBySentences splits seg 0 into #0/#1, so #2 is "That's maze spelled M-A-Z-E."
+                                                confidence: "high",
+                                                adType: "host_read",
+                                                sponsor: "Maze",
+                                                reason: "Promoting Maze with URL",
+                                            },
+                                        ],
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                },
+            }),
+        };
+
+        const result = await extractAdIntervals(trans, {
+            refineBoundaries: false,
+            client: mockClient as any,
+        });
+        expect(result.ad_intervals).toHaveLength(1);
+        expect(result.ad_intervals[0].startSeconds).toBe(152.16);
+        // Must absorb "Mazehq.com slash darknet." (213.20) and stop strictly BEFORE listener outreach (213.50)
+        expect(result.ad_intervals[0].endSeconds).toBe(213.2);
+    });
 });
