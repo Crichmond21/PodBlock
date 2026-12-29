@@ -266,8 +266,22 @@ export async function detectSilenceNearTimestamp(
     });
 }
 
+export interface SpeechSegmentBound {
+    start: number;
+    end: number;
+    text?: string;
+}
+
 export interface SnapAdIntervalsOptions {
     maxSnapSeconds?: number;
+    /**
+     * When `speechSegments` shows a non-speech gap >= 2.5s immediately after an ad's
+     * spoken end (e.g. a sponsor music bed fading out before episode audio resumes),
+     * allows snapping `endSeconds` forward to the earliest silence midpoint within
+     * `maxFadeOutSnapSeconds` (default 5.0s), strictly before the next spoken segment.
+     */
+    maxFadeOutSnapSeconds?: number;
+    speechSegments?: SpeechSegmentBound[];
     noiseThresholdDb?: number;
     minSilenceDurationSeconds?: number;
     minConfidence?: "high" | "medium" | "low";
@@ -278,9 +292,62 @@ export interface SnapAdIntervalsOptions {
     ) => Promise<SilenceSpan[]>;
 }
 
+const NON_SPEECH_MARKER_PATTERN =
+    /^(?:[♪♫\s.,!?-]+|\[(?:music|applause|laughter|silence|blank_audio)\]|\((?:music|applause|laughter|silence)\))$/i;
+
+function isSpokenSegment(seg: SpeechSegmentBound): boolean {
+    if (seg.text === undefined) return true;
+    const trimmed = seg.text.trim();
+    if (!trimmed) return false;
+    return !NON_SPEECH_MARKER_PATTERN.test(trimmed);
+}
+
+function findNextSpeechStartSeconds(
+    edgeSeconds: number,
+    speechSegments?: SpeechSegmentBound[]
+): number | undefined {
+    if (!speechSegments || speechSegments.length === 0) return undefined;
+    let earliest: number | undefined;
+    for (const seg of speechSegments) {
+        if (!isSpokenSegment(seg)) continue;
+        if (seg.start >= edgeSeconds - 0.15) {
+            if (earliest === undefined || seg.start < earliest) {
+                earliest = seg.start;
+            }
+        }
+    }
+    return earliest;
+}
+
+export function pickEarliestForwardSilenceMidpoint(
+    edgeSeconds: number,
+    silences: SilenceSpan[],
+    maxForwardSeconds: number,
+    maxAllowedSeconds: number
+): number | undefined {
+    const upperBound = Math.min(edgeSeconds + maxForwardSeconds, maxAllowedSeconds);
+    if (upperBound <= edgeSeconds) return undefined;
+
+    let earliest: SilenceSpan | undefined;
+    for (const span of silences) {
+        if (span.startSeconds < edgeSeconds - 0.1) continue;
+        if (span.midpointSeconds < edgeSeconds || span.midpointSeconds > upperBound) {
+            continue;
+        }
+        if (!earliest || span.midpointSeconds < earliest.midpointSeconds) {
+            earliest = span;
+        }
+    }
+
+    return earliest ? Number(earliest.midpointSeconds.toFixed(3)) : undefined;
+}
+
 /**
  * Refines LLM/Whisper ad boundaries by snapping non-zero start/end edges to the
  * nearest quiet pause midpoint detected in the actual audio stream (`±maxSnapSeconds`).
+ * When `speechSegments` reveals a non-speech gap after an ad (e.g. fading sponsor music
+ * bed) and no immediate silence exists, probes forward up to `maxFadeOutSnapSeconds`
+ * (strictly before the next spoken line) to land cleanly on the fade-out silence.
  * Falls back cleanly to original timestamps if silence detection finds no pause or fails.
  */
 export async function snapAdIntervalsToSilence(
@@ -290,6 +357,7 @@ export async function snapAdIntervalsToSilence(
     options: SnapAdIntervalsOptions = {}
 ): Promise<AdInterval[]> {
     const maxSnapSeconds = options.maxSnapSeconds ?? 2.0;
+    const maxFadeOutSnapSeconds = options.maxFadeOutSnapSeconds ?? 5.0;
     const minConfidence = options.minConfidence ?? "low";
     const minRank = CONFIDENCE_RANK[minConfidence];
     const probeRadius = maxSnapSeconds + 0.75;
@@ -333,18 +401,64 @@ export async function snapAdIntervalsToSilence(
 
         if (endSeconds < totalDurationSeconds - 0.5) {
             try {
+                const nextSpeechStart = findNextSpeechStartSeconds(
+                    endSeconds,
+                    options.speechSegments
+                );
+                const hasPostAdMusicGap =
+                    nextSpeechStart !== undefined &&
+                    nextSpeechStart - endSeconds >= 2.5 &&
+                    maxFadeOutSnapSeconds > maxSnapSeconds;
+
                 const silences = await detectFn(inputPath, endSeconds, probeRadius);
-                const candidate = pickClosestSilenceMidpoint(
+                const rawCandidate = pickClosestSilenceMidpoint(
                     endSeconds,
                     silences,
                     maxSnapSeconds
                 );
+
+                // When a sponsor music bed fades out into a long non-speech gap, avoid
+                // snapping backward into the final spoken word if a dip preceded endSeconds.
+                const usableStandardCandidate =
+                    rawCandidate !== undefined &&
+                    (!hasPostAdMusicGap || rawCandidate >= endSeconds - 0.35)
+                        ? rawCandidate
+                        : undefined;
+
+                let chosenEnd = usableStandardCandidate;
+
+                if (chosenEnd === undefined && hasPostAdMusicGap && nextSpeechStart !== undefined) {
+                    const maxAllowed = Math.min(totalDurationSeconds, nextSpeechStart - 0.25);
+                    chosenEnd = pickEarliestForwardSilenceMidpoint(
+                        endSeconds,
+                        silences,
+                        maxFadeOutSnapSeconds,
+                        maxAllowed
+                    );
+
+                    if (chosenEnd === undefined && maxAllowed > endSeconds + maxSnapSeconds) {
+                        const fadeWindowEnd = Math.min(
+                            totalDurationSeconds,
+                            Math.min(endSeconds + maxFadeOutSnapSeconds, maxAllowed) + 0.75
+                        );
+                        const fadeCenter = (endSeconds + fadeWindowEnd) / 2;
+                        const fadeRadius = Math.max(0.5, (fadeWindowEnd - endSeconds) / 2);
+                        const fadeSilences = await detectFn(inputPath, fadeCenter, fadeRadius);
+                        chosenEnd = pickEarliestForwardSilenceMidpoint(
+                            endSeconds,
+                            fadeSilences,
+                            maxFadeOutSnapSeconds,
+                            maxAllowed
+                        );
+                    }
+                }
+
                 if (
-                    candidate !== undefined &&
-                    candidate > startSeconds + 0.5 &&
-                    candidate <= totalDurationSeconds
+                    chosenEnd !== undefined &&
+                    chosenEnd > startSeconds + 0.5 &&
+                    chosenEnd <= totalDurationSeconds
                 ) {
-                    endSeconds = candidate;
+                    endSeconds = chosenEnd;
                 }
             } catch (err) {
                 console.warn(

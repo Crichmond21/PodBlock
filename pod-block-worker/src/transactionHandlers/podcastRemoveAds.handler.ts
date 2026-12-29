@@ -14,6 +14,7 @@ import {
     computeKeepSegments,
     probeAudioDurationSeconds,
     snapAdIntervalsToSilence,
+    SpeechSegmentBound,
     stitchCleanAudio,
 } from "../utils/audioStitcher";
 import { DynamoDBHandler } from "../utils/dynamoDBHandler";
@@ -130,11 +131,31 @@ export const removeEpisodeAds = async (
                 | "low"
                 | undefined) ?? "low";
 
+        let speechSegments: SpeechSegmentBound[] | undefined;
+        try {
+            const transcription = await readS3Json(`${s3KeyPrefix}/transcription.json`);
+            if (Array.isArray(transcription?.segments)) {
+                speechSegments = transcription.segments
+                    .filter(
+                        (s: any) =>
+                            typeof s?.start === "number" &&
+                            typeof s?.end === "number"
+                    )
+                    .map((s: any) => ({
+                        start: s.start,
+                        end: s.end,
+                        text: typeof s.text === "string" ? s.text : undefined,
+                    }));
+            }
+        } catch {
+            // Optional: fall back cleanly to standard silence snapping if transcript is unavailable
+        }
+
         const snappedIntervals = await snapAdIntervalsToSilence(
             tempInputPath,
             originalDurationSeconds,
             adIntervals,
-            { minConfidence }
+            { minConfidence, speechSegments }
         );
 
         const { keepSegments, keptDurationSeconds, removedDurationSeconds } =
