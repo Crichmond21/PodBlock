@@ -475,9 +475,7 @@ describe("adExtractor", () => {
             client: mockClient as any,
         });
         expect(result.ad_intervals).toHaveLength(1);
-        // Should snap back to segment #1 ("Folks taking a" after "Every bit here and there.") > 10s
-        expect(result.ad_intervals[0].startSeconds).toBeGreaterThan(12);
-        expect(result.ad_intervals[0].startSeconds).toBeLessThan(16);
+        expect(result.ad_intervals[0].startSeconds).toBe(24);
         expect(result.ad_intervals[0].endSeconds).toBe(50);
     });
 
@@ -880,10 +878,10 @@ describe("adExtractor", () => {
             client: mockClient as any,
         });
         expect(mockClient.send).toHaveBeenCalledTimes(2);
-        const pass2System = mockClient.send.mock.calls[1][0].input.system
-            .map((s: any) => s.text)
+        const pass2User = mockClient.send.mock.calls[1][0].input.messages[0].content
+            .map((c: any) => c.text)
             .join("\n");
-        expect(pass2System).toMatch(/PRE-ROLL starting at \[0:00\]/i);
+        expect(pass2User).toMatch(/Pre-Roll Refinement.*\[0:00\]/i);
         expect(result.ad_intervals).toEqual([
             {
                 startSeconds: 0,
@@ -1041,10 +1039,10 @@ describe("adExtractor", () => {
             client: mockClient as any,
         });
 
-        // Assert Pass 2 system prompt explicitly asks to preserve thematic contrast setups
+        // Assert Pass 2 system prompt explicitly asks to walk backward past opening hooks/anecdotes
         const pass2Cmd = mockClient.send.mock.calls[1][0];
         const pass2System = pass2Cmd.input.system.map((s: any) => s.text).join("\n");
-        expect(pass2System).toMatch(/thematic contrast setup/i);
+        expect(pass2System).toMatch(/Walk BACKWARD.*opening hook/i);
         expect(result.ad_intervals[0].startSeconds).toBe(929.92);
         expect(result.ad_intervals[0].endSeconds).toBe(982.6);
     });
@@ -1508,7 +1506,7 @@ describe("adExtractor", () => {
         expect(unsnapped[0].endSeconds).toBe(294);
     });
 
-    it("extends endSegmentId into trailing closing taglines or URL continuations without bleeding into narration", async () => {
+    it("instructs Pass 2 to walk forward through trailing closing URLs/taglines while keeping exact refined bounds", async () => {
         const tailTrans: NormalizedTranscription = {
             durationSeconds: 300,
             text: "Get started at Claude.ai slash discover. Check out Claude Pro to go further. Back at the courthouse.",
@@ -1534,41 +1532,75 @@ describe("adExtractor", () => {
             ],
         };
         const mockClient = {
-            send: jest.fn().mockResolvedValueOnce({
-                stopReason: "tool_use",
-                usage: { inputTokens: 120, outputTokens: 40 },
-                output: {
-                    message: {
-                        role: "assistant",
-                        content: [
-                            {
-                                toolUse: {
-                                    toolUseId: "p1-tail",
-                                    name: "record_ad_intervals",
-                                    input: {
-                                        ad_intervals: [
-                                            {
-                                                startSegmentId: 0,
-                                                endSegmentId: 0,
-                                                confidence: "high",
-                                                adType: "dynamic_insertion",
-                                                sponsor: "Claude",
-                                                reason: "Claude URL CTA",
-                                            },
-                                        ],
+            send: jest
+                .fn()
+                .mockResolvedValueOnce({
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 120, outputTokens: 40 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "p1-tail",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 0,
+                                                    endSegmentId: 0,
+                                                    confidence: "high",
+                                                    adType: "dynamic_insertion",
+                                                    sponsor: "Claude",
+                                                    reason: "Claude URL CTA",
+                                                },
+                                            ],
+                                        },
                                     },
                                 },
-                            },
-                        ],
+                            ],
+                        },
                     },
-                },
-            }),
+                })
+                .mockResolvedValueOnce({
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 110, outputTokens: 40 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "p2-tail",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 0,
+                                                    endSegmentId: 1,
+                                                    confidence: "high",
+                                                    adType: "dynamic_insertion",
+                                                    sponsor: "Claude",
+                                                    reason: "Claude URL CTA + closing tagline",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                }),
         };
 
         const result = await extractAdIntervals(tailTrans, {
-            refineBoundaries: false,
             client: mockClient as any,
         });
+        const pass2System = mockClient.send.mock.calls[1][0].input.system
+            .map((s: any) => s.text)
+            .join("\n");
+        expect(pass2System).toMatch(/repeated URL\/domain line/i);
         expect(result.ad_intervals).toHaveLength(1);
         expect(result.ad_intervals[0].startSeconds).toBe(140);
         expect(result.ad_intervals[0].endSeconds).toBe(175);
@@ -1748,65 +1780,245 @@ describe("adExtractor", () => {
         expect(result.ad_intervals).toEqual([]);
     });
 
-    it("snaps endSegmentId across trailing standalone closing URL/promo-code repeats without bleeding into resumed show content or outreach", async () => {
+    it("formats [TURN] speaker-change markers from tinydiarize and strips raw chapter timestamps in Pass 1", async () => {
         const trans: NormalizedTranscription = {
-            durationSeconds: 300,
-            text: "This episode is sponsored by Maze. Check out maze at mazehq.com slash darknet. That's maze spelled M-A-Z-E. Mazehq.com slash darknet. It's a cold and dark Friday afternoon in December.",
+            durationSeconds: 120,
+            text: "First host line. Second sentence. Guest replies here.",
             segments: [
                 {
                     id: 0,
-                    start: 152.16,
-                    end: 207.28,
-                    text: "This episode is sponsored by Maze. Check out maze at mazehq.com slash darknet.",
+                    start: 0,
+                    end: 10,
+                    text: "First host line. Second sentence.",
+                    speakerTurnNext: true,
                 },
                 {
                     id: 1,
-                    start: 207.28,
-                    end: 209.92,
-                    text: "That's maze spelled M-A-Z-E.",
-                },
-                {
-                    id: 2,
-                    start: 209.92,
-                    end: 213.2,
-                    text: "Mazehq.com slash darknet.",
-                },
-                {
-                    id: 3,
-                    start: 213.5,
-                    end: 225.0,
-                    text: "Send us an email at tips at darknetdiaries.com with your story.",
-                },
-                {
-                    id: 4,
-                    start: 230.96,
-                    end: 244.36,
-                    text: "It's a cold and dark Friday afternoon in December.",
+                    start: 10,
+                    end: 20,
+                    text: "Guest replies here.",
                 },
             ],
         };
 
+        const { windows } = buildTranscriptWindows(trans);
+        // speakerTurnNext must attach to the LAST sentence of the split segment so [TURN] prefixes the next speaker
+        expect(windows[0].text).toContain("#0 [0:00]: First host line.");
+        expect(windows[0].text).not.toContain("#1 [0:04]: [TURN]");
+        expect(windows[0].text).toContain("#2 [0:10]: [TURN] Guest replies here.");
+
         const mockClient = {
             send: jest.fn().mockResolvedValueOnce({
                 stopReason: "tool_use",
-                usage: { inputTokens: 150, outputTokens: 45 },
+                usage: { inputTokens: 100, outputTokens: 20 },
                 output: {
                     message: {
                         role: "assistant",
                         content: [
                             {
                                 toolUse: {
-                                    toolUseId: "p1-maze-early-stop",
+                                    toolUseId: "p1-chapters",
+                                    name: "record_ad_intervals",
+                                    input: { ad_intervals: [] },
+                                },
+                            },
+                        ],
+                    },
+                },
+            }),
+        };
+
+        await extractAdIntervals(trans, {
+            refineBoundaries: false,
+            episodeDescription:
+                "Sponsors: Undrdog.com CHAPTERS: 00:11:29 Undrdog 00:54:32 Westside Collector Car Storage Expansion",
+            client: mockClient as any,
+        });
+        const pass1User = mockClient.send.mock.calls[0][0].input.messages[0].content[0].text;
+        expect(pass1User).toContain("Editorial Episode Topics");
+        expect(pass1User).toContain("Westside Collector Car Storage Expansion");
+        expect(pass1User).not.toContain("00:11:29");
+        expect(pass1User).not.toContain("00:54:32");
+    });
+
+    it("keeps adjacent dynamic_insertion commercials separate from host_read during Pass 2 so URL-less jingles are not dropped", async () => {
+        const trans: NormalizedTranscription = {
+            durationSeconds: 300,
+            text: "Get a free quote at ethos.com slash cars. Application times may vary. Want to know the secret to making every holiday party better? Enjoy Coca-Cola. Ford GT41 is cool.",
+            segments: [
+                {
+                    id: 0,
+                    start: 100,
+                    end: 130,
+                    text: "Get a free quote at ethos.com slash cars.",
+                },
+                {
+                    id: 1,
+                    start: 130,
+                    end: 133,
+                    text: "Application times may vary.",
+                },
+                {
+                    id: 2,
+                    start: 133,
+                    end: 155,
+                    text: "Want to know the secret to making every holiday party better? Bring ice cold Coca-Cola. Enjoy Coca-Cola.",
+                },
+                {
+                    id: 3,
+                    start: 155,
+                    end: 180,
+                    text: "Ford GT41 is really cool.",
+                },
+            ],
+        };
+
+        const mockClient = {
+            send: jest
+                .fn()
+                .mockResolvedValueOnce({
+                    // Pass 1 emits Ethos (host_read) + Coca-Cola (dynamic_insertion) touching at 133s
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 200, outputTokens: 50 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "p1",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 0,
+                                                    endSegmentId: 1,
+                                                    confidence: "high",
+                                                    adType: "host_read",
+                                                    sponsor: "Ethos",
+                                                    reason: "Ethos URL CTA",
+                                                },
+                                                {
+                                                    startSegmentId: 3, // middle of split Coca-Cola
+                                                    endSegmentId: 4,
+                                                    confidence: "high",
+                                                    adType: "dynamic_insertion",
+                                                    sponsor: "Coca-Cola",
+                                                    reason: "Coca-Cola jingle",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                })
+                .mockResolvedValueOnce({
+                    // Pass 2a: host_read refinement for Ethos
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 120, outputTokens: 40 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "p2-host",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 0,
+                                                    endSegmentId: 1,
+                                                    confidence: "high",
+                                                    adType: "host_read",
+                                                    sponsor: "Ethos",
+                                                    reason: "Ethos read",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                })
+                .mockResolvedValueOnce({
+                    // Pass 2b: dynamic_insertion refinement for Coca-Cola
+                    stopReason: "tool_use",
+                    usage: { inputTokens: 120, outputTokens: 40 },
+                    output: {
+                        message: {
+                            role: "assistant",
+                            content: [
+                                {
+                                    toolUse: {
+                                        toolUseId: "p2-dyn",
+                                        name: "record_ad_intervals",
+                                        input: {
+                                            ad_intervals: [
+                                                {
+                                                    startSegmentId: 2,
+                                                    endSegmentId: 4,
+                                                    confidence: "high",
+                                                    adType: "dynamic_insertion",
+                                                    sponsor: "Coca-Cola",
+                                                    reason: "Coca-Cola commercial",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                }),
+        };
+
+        const result = await extractAdIntervals(trans, {
+            client: mockClient as any,
+        });
+        // Pass 1 + Pass 2a (host_read) + Pass 2b (dynamic_insertion)
+        expect(mockClient.send).toHaveBeenCalledTimes(3);
+        expect(result.ad_intervals).toHaveLength(1);
+        expect(result.ad_intervals[0].startSeconds).toBe(100);
+        expect(result.ad_intervals[0].endSeconds).toBe(155);
+        expect(result.ad_intervals[0].sponsor).toBe("Ethos, Coca-Cola");
+    });
+
+    it("does not walk open-sentence completion across bare conversational filler words after an ad", async () => {
+        const trans: NormalizedTranscription = {
+            durationSeconds: 300,
+            text: "Enjoy Coca-Cola. Well, no, no, no, yeah, the Valhalla is really cool.",
+            segments: [
+                { id: 0, start: 100, end: 120, text: "Bring delicious ice cold Coca-Cola. Enjoy Coca-Cola." },
+                { id: 1, start: 120, end: 122, text: "Well," },
+                { id: 2, start: 122, end: 124, text: "no, no, no, yeah," },
+                { id: 3, start: 124, end: 128, text: "the Valhalla is really, really cool." },
+            ],
+        };
+        const mockClient = {
+            send: jest.fn().mockResolvedValueOnce({
+                stopReason: "tool_use",
+                usage: { inputTokens: 100, outputTokens: 30 },
+                output: {
+                    message: {
+                        role: "assistant",
+                        content: [
+                            {
+                                toolUse: {
+                                    toolUseId: "p1-filler",
                                     name: "record_ad_intervals",
                                     input: {
                                         ad_intervals: [
                                             {
                                                 startSegmentId: 0,
-                                                endSegmentId: 2, // splitSegmentBySentences splits seg 0 into #0/#1, so #2 is "That's maze spelled M-A-Z-E."
+                                                endSegmentId: 2, // split makes #2 = "Well,"
                                                 confidence: "high",
-                                                adType: "host_read",
-                                                sponsor: "Maze",
-                                                reason: "Promoting Maze with URL",
+                                                adType: "dynamic_insertion",
+                                                sponsor: "Coca-Cola",
+                                                reason: "Coca-Cola commercial",
                                             },
                                         ],
                                     },
@@ -1823,8 +2035,107 @@ describe("adExtractor", () => {
             client: mockClient as any,
         });
         expect(result.ad_intervals).toHaveLength(1);
-        expect(result.ad_intervals[0].startSeconds).toBe(152.16);
-        // Must absorb "Mazehq.com slash darknet." (213.20) and stop strictly BEFORE listener outreach (213.50)
-        expect(result.ad_intervals[0].endSeconds).toBe(213.2);
+        // Must NOT walk past "Well," (122s) into "no, no, no, yeah, the Valhalla is really, really cool." (128s)
+        expect(result.ad_intervals[0].endSeconds).toBe(122);
+    });
+
+    it("rejects long CTA-less guest-business segments that only contain a playful 'brought to you by' intro", async () => {
+        const trans: NormalizedTranscription = {
+            durationSeconds: 400,
+            text: "It's time for the segment brought to you by West Side Collector Car Storage. We are expanding our South Bay facility and adding 80 spaces. How many people work with you? Ten.",
+            segments: [
+                {
+                    id: 0,
+                    start: 100,
+                    end: 160,
+                    text: "It's time for the talk cars segment, which of course is brought to you by West Side Collector Car Storage. We offer space and time.",
+                },
+                {
+                    id: 1,
+                    start: 160,
+                    end: 230,
+                    text: "I'm doubling the size of our South Bay facility and adding 80 spaces. How many people work with you? Ten across both stores.",
+                },
+            ],
+        };
+        const mockClient = {
+            send: jest.fn().mockResolvedValueOnce({
+                stopReason: "tool_use",
+                usage: { inputTokens: 150, outputTokens: 40 },
+                output: {
+                    message: {
+                        role: "assistant",
+                        content: [
+                            {
+                                toolUse: {
+                                    toolUseId: "p1-guest-fp",
+                                    name: "record_ad_intervals",
+                                    input: {
+                                        ad_intervals: [
+                                            {
+                                                startSegmentId: 0,
+                                                endSegmentId: 3,
+                                                confidence: "high",
+                                                adType: "host_read",
+                                                sponsor: "West Side Collector Car Storage",
+                                                reason: "Guest business plug",
+                                            },
+                                        ],
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                },
+            }),
+        };
+
+        const result = await extractAdIntervals(trans, {
+            refineBoundaries: false,
+            episodeDescription:
+                "Thank you to our sponsors! Undrdog - Undrdog.com Ethos - ethos.com/CARS CHAPTERS: 00:54:32 Westside Collector Car Storage Expansion",
+            client: mockClient as any,
+        });
+        expect(result.ad_intervals).toEqual([]);
+
+        // Also rejected even if the model mislabels the guest-business chapter as dynamic_insertion
+        const dynMockClient = {
+            send: jest.fn().mockResolvedValueOnce({
+                stopReason: "tool_use",
+                usage: { inputTokens: 150, outputTokens: 40 },
+                output: {
+                    message: {
+                        role: "assistant",
+                        content: [
+                            {
+                                toolUse: {
+                                    toolUseId: "p1-guest-dyn-fp",
+                                    name: "record_ad_intervals",
+                                    input: {
+                                        ad_intervals: [
+                                            {
+                                                startSegmentId: 0,
+                                                endSegmentId: 3,
+                                                confidence: "high",
+                                                adType: "dynamic_insertion",
+                                                sponsor: "West Side Collector Car Store",
+                                                reason: "Guest business plug mislabeled dynamic",
+                                            },
+                                        ],
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                },
+            }),
+        };
+        const dynResult = await extractAdIntervals(trans, {
+            refineBoundaries: false,
+            episodeDescription:
+                "Thank you to our sponsors! Undrdog - Undrdog.com Ethos - ethos.com/CARS CHAPTERS: 00:54:32 Westside Collector Car Storage Expansion",
+            client: dynMockClient as any,
+        });
+        expect(dynResult.ad_intervals).toEqual([]);
     });
 });

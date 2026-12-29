@@ -30,6 +30,8 @@ export interface TranscriptionSegment {
     start: number;
     end: number;
     text: string;
+    /** True when tinydiarize (`-tdrz`) detects a speaker change right after this segment. */
+    speakerTurnNext?: boolean;
 }
 
 export interface NormalizedTranscription {
@@ -283,12 +285,14 @@ export function normalizeWhisperOutput(
                         ? entry.offsets.to / 1000
                         : parseWhisperTimestamp(entry?.timestamps?.to);
                 const text = typeof entry?.text === "string" ? entry.text.trim() : "";
+                const speakerTurnNext = entry?.speaker_turn_next === true;
 
                 return {
                     id: index,
                     start,
                     end,
                     text,
+                    ...(speakerTurnNext ? { speakerTurnNext: true } : {}),
                 };
             }
         );
@@ -312,6 +316,9 @@ export function normalizeWhisperOutput(
                   start: typeof seg?.start === "number" ? seg.start : 0,
                   end: typeof seg?.end === "number" ? seg.end : 0,
                   text: typeof seg?.text === "string" ? seg.text.trim() : "",
+                  ...(seg?.speakerTurnNext === true || seg?.speaker_turn_next === true
+                      ? { speakerTurnNext: true }
+                      : {}),
               }))
             : [];
 

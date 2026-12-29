@@ -436,6 +436,19 @@ export function App() {
       const cur = currentNavSnapshot();
       if (nextExpanded) {
         if (cur.playerExpanded && !cur.detailEpisodeId) return;
+        if (cur.playerExpanded && cur.detailEpisodeId) {
+          popToNavMatch(
+            (snap) => snap.playerExpanded && snap.detailEpisodeId === null,
+            {
+              tab: cur.tab,
+              searchActive: cur.searchActive,
+              selectedPodcast: cur.selectedPodcast,
+              playerExpanded: true,
+              detailEpisodeId: null,
+            }
+          );
+          return;
+        }
         pushNav({
           tab: cur.tab,
           searchActive: cur.searchActive,
@@ -894,7 +907,7 @@ export function App() {
         track={currentTrack}
         playSignal={playSignal}
         seekRequest={seekRequest}
-        expanded={playerExpanded}
+        expanded={playerExpanded && !activeDetailItem}
         onExpandedChange={handlePlayerExpandedChange}
         onPlayingChange={setIsPlaying}
         onSwitchVariant={(variant) => handleSwitchVariant(variant)}
