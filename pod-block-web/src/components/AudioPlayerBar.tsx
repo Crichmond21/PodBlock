@@ -110,6 +110,7 @@ export function AudioPlayerBar({
   onOpenDetails,
 }: AudioPlayerBarProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const dockRef = useRef<HTMLDivElement | null>(null);
   const urlCacheRef = useRef<Map<string, CachedAudioUrl>>(new Map());
   const timelineCacheRef = useRef<Map<string, EpisodeTimeline>>(new Map());
   const pendingResumeTimeRef = useRef<PendingSeek | null>(null);
@@ -780,6 +781,36 @@ export function AudioPlayerBar({
     }
   }
 
+  useEffect(() => {
+    const el = dockRef.current;
+    if (!track || expanded || !el) {
+      document.documentElement.style.removeProperty("--player-dock-height");
+      return;
+    }
+
+    const updateHeight = () => {
+      const h = Math.ceil(el.getBoundingClientRect().height);
+      if (h > 0) {
+        document.documentElement.style.setProperty("--player-dock-height", `${h}px`);
+      }
+    };
+
+    updateHeight();
+
+    if (typeof ResizeObserver === "undefined") {
+      return () => {
+        document.documentElement.style.removeProperty("--player-dock-height");
+      };
+    }
+
+    const observer = new ResizeObserver(updateHeight);
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      document.documentElement.style.removeProperty("--player-dock-height");
+    };
+  }, [track, expanded, error]);
+
   if (!track) return null;
 
   const effectiveDuration =
@@ -1041,6 +1072,7 @@ export function AudioPlayerBar({
         </div>
       ) : (
         <div
+          ref={dockRef}
           className="player-dock player-dock-tappable"
           role="region"
           aria-label="Audio player"

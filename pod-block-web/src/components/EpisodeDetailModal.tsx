@@ -274,7 +274,7 @@ export function EpisodeDetailModal({
 
   return (
     <div
-      className="modal-backdrop"
+      className={`modal-backdrop ${currentTrack ? "modal-backdrop-with-player" : ""}`}
       role="presentation"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
